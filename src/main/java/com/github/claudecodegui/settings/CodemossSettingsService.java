@@ -3209,17 +3209,18 @@ public class CodemossSettingsService {
      * @param envFile     file path, or null/empty to record an explicit opt-out
      */
     public void setEnvFile(String projectPath, String envFile) throws IOException {
-        JsonObject config = readConfig();
         String trimmed = envFile != null ? envFile.trim() : "";
         String v = trimmed.isEmpty() ? ENV_FILE_DISABLED : trimmed;
-
-        JsonObject envFileObj = readEnvFileObject(config);
         String key = projectPath != null ? projectPath : "default";
-        envFileObj.addProperty(key, v);
 
-        config.remove(ENV_FILE_CONFIG_KEY);
-        config.add(ENV_FILE_CONFIG_KEY, envFileObj);
-        writeConfig(config);
+        runConfigTransaction(() -> {
+            JsonObject config = readConfig();
+            JsonObject envFileObj = readEnvFileObject(config);
+            envFileObj.addProperty(key, v);
+            config.remove(ENV_FILE_CONFIG_KEY);
+            config.add(ENV_FILE_CONFIG_KEY, envFileObj);
+            writeConfig(config);
+        });
         LOG.debug("[CodemossSettings] Set env file for project '" + key + "': " + describeEnvFileValue(v));
     }
 
@@ -3232,23 +3233,30 @@ public class CodemossSettingsService {
      * @param projectPath the current project's base path (may be null for the global default)
      */
     public void resetEnvFile(String projectPath) throws IOException {
-        JsonObject config = readConfig();
-        JsonElement existing = config.get(ENV_FILE_CONFIG_KEY);
-        if (existing == null || !existing.isJsonObject()) {
-            LOG.debug("[CodemossSettings] Env file already unconfigured, nothing to reset");
-            return;
-        }
         String key = projectPath != null ? projectPath : "default";
-        JsonObject envFileObj = existing.getAsJsonObject();
-        if (!envFileObj.has(key)) {
-            LOG.debug("[CodemossSettings] Env file already unconfigured for '" + key + "'");
-            return;
+        boolean[] removed = {false};
+
+        runConfigTransaction(() -> {
+            JsonObject config = readConfig();
+            JsonElement existing = config.get(ENV_FILE_CONFIG_KEY);
+            if (existing == null || !existing.isJsonObject()) {
+                return;
+            }
+            JsonObject envFileObj = existing.getAsJsonObject();
+            if (!envFileObj.has(key)) {
+                return;
+            }
+            envFileObj.remove(key);
+            config.remove(ENV_FILE_CONFIG_KEY);
+            config.add(ENV_FILE_CONFIG_KEY, envFileObj);
+            writeConfig(config);
+            removed[0] = true;
+        });
+        if (removed[0]) {
+            LOG.debug("[CodemossSettings] Reset env file for project '" + key + "' to auto-discovery");
+        } else {
+            LOG.debug("[CodemossSettings] Env file already unconfigured for '" + key + "', nothing to reset");
         }
-        envFileObj.remove(key);
-        config.remove(ENV_FILE_CONFIG_KEY);
-        config.add(ENV_FILE_CONFIG_KEY, envFileObj);
-        writeConfig(config);
-        LOG.debug("[CodemossSettings] Reset env file for project '" + key + "' to auto-discovery");
     }
 
     /**
