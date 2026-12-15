@@ -234,6 +234,22 @@ async function createRuntime(params, { log } = {}) {
 
   const workCwd = (params.cwd || '').trim() || process.cwd();
 
+  // Fingerprint changed (edited .env) for the same session: a stale runtime
+  // with the old fingerprint may still be alive under a different key. Its
+  // applied vars occupy process.env, and applyEnvFileVars only sets unset
+  // names — so the new file's values would be silently skipped. Dispose the
+  // stale twin first (restores its savedEnv), unless a turn is in flight.
+  const staleTwin = getAllRuntimes().find((rt) =>
+    !rt.closed
+    && rt.key !== key
+    && rt.epoch === (params.runtimeSessionEpoch || params.epoch || 'default')
+    && (rt.cwd || '') === workCwd
+    && (rt.savedEnv && Object.keys(rt.savedEnv).length > 0));
+  if (staleTwin && (staleTwin.activeTurnCount || 0) === 0) {
+    console.log('[GROK-ACP] disposing stale env-file runtime (fingerprint changed)');
+    await disposeRuntime(staleTwin);
+  }
+
   // Load env file BEFORE auth resolution so XAI_API_KEY / GROK_AUTH_METHOD from
   // the file are visible to resolveEffectiveGrokAuth (reviewer round 2: auth ran
   // first and the OAuth branch then stripped the loaded key). Trust-gated:

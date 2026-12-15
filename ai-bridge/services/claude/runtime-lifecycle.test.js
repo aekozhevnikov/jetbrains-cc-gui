@@ -678,6 +678,45 @@ test('acquireRuntime rebuilds the runtime when the [1m] context toggle changes',
   }
 });
 
+test('env file variable reaches the Claude CLI child env only for trusted projects', () => {
+  // Same child-process isolation as the [1m]-toggle scenario above: the child
+  // drives buildRequestContext()/acquireRuntime() with a fake SDK query that
+  // snapshots process.env at spawn. The child creates the project .env itself
+  // (in ENVFILE_PROJECT_DIR) and asserts (a) trusted -> var in child env and
+  // denylisted ANTHROPIC_BASE_URL filtered, (b) untrusted -> nothing loaded,
+  // (c) dispose restores process.env. See runtime-lifecycle.envfile.child.mjs.
+  const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-gui-envfile-home-'));
+  const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-gui-envfile-proj-'));
+  try {
+    fs.mkdirSync(path.join(tempHome, '.codemoss'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tempHome, '.codemoss', 'config.json'),
+      JSON.stringify({ claude: { current: '__cli_login__', providers: {} } }),
+      'utf8'
+    );
+
+    const childPath = fileURLToPath(
+      new URL('./runtime-lifecycle.envfile.child.mjs', import.meta.url)
+    );
+    const output = execFileSync(process.execPath, [childPath], {
+      cwd: process.cwd(),
+      env: {
+        ...process.env,
+        HOME: tempHome,
+        USERPROFILE: tempHome,
+        ENVFILE_PROJECT_DIR: projectDir,
+      },
+      encoding: 'utf8',
+      timeout: 30000,
+    });
+
+    assert.match(output, /SCENARIO_OK/, `child scenario did not pass:\n${output}`);
+  } finally {
+    fs.rmSync(tempHome, { recursive: true, force: true });
+    fs.rmSync(projectDir, { recursive: true, force: true });
+  }
+});
+
 // ============================================================================
 // buildRuntimeSignature — bypassPermissions (Full Auto) rebuild
 // ============================================================================
