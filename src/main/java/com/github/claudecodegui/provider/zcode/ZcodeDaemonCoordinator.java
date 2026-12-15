@@ -4,9 +4,11 @@ import com.github.claudecodegui.bridge.BridgeDirectoryResolver;
 import com.github.claudecodegui.bridge.EnvironmentConfigurator;
 import com.github.claudecodegui.bridge.NodeDetector;
 import com.github.claudecodegui.provider.common.DaemonBridge;
+import com.github.claudecodegui.settings.CodemossSettingsService;
 import com.google.gson.JsonObject;
 import com.intellij.openapi.diagnostic.Logger;
 
+import java.io.IOException;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -179,6 +181,17 @@ class ZcodeDaemonCoordinator {
                 params.addProperty("permissionMode", "default");
                 params.addProperty("model", "");
                 params.addProperty("streaming", true);
+
+                // Add envFile if configured
+                String envFile = null;
+                try {
+                    envFile = new CodemossSettingsService().getEnvFile(cwd);
+                } catch (IOException e) {
+                    // Ignore, will use auto-discovery
+                }
+                if (envFile != null && !envFile.isEmpty() && !CodemossSettingsService.isEnvFileDisabled(envFile)) {
+                    params.addProperty("envFile", envFile);
+                }
                 // ZCode credentials are resolved Node-side from the desktop client
                 // config; bridge will enrich via its env config
                 params.add("env", new JsonObject());

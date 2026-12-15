@@ -180,7 +180,21 @@ class GrokDaemonCoordinator {
                 params.addProperty("model", "");
                 params.addProperty("streaming", true);
                 // Grok env is mostly XAI_ / GROK_ ; bridge will enrich via its env config
-                params.add("env", new JsonObject());
+                JsonObject envObj = new JsonObject();
+
+                // Resolve and include env file for preconnect
+                String envFile = null;
+                try {
+                    envFile = new GrokSDKBridge().resolveEnvFile(cwd);
+                } catch (Exception e) {
+                    log.debug("[GrokDaemonCoordinator] Failed to resolve env file: " + e.getMessage());
+                }
+                if (envFile != null && !envFile.isEmpty() && !CodemossSettingsService.isEnvFileDisabled(envFile)) {
+                    envObj.addProperty("envFile", envFile);
+                    log.debug("[GrokDaemonCoordinator] preconnect envFile=" + envFile);
+                }
+
+                params.add("env", envObj);
 
                 CompletableFuture<Boolean> preconnectFuture = daemon.sendCommand(
                         "grok.preconnect",

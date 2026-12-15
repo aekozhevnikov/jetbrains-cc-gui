@@ -529,6 +529,11 @@ interface Window {
   updateWorkingDirectory?: (json: string) => void;
 
   /**
+   * Update env file configuration (called from Java backend)
+   */
+  updateEnvFile?: (json: string) => void;
+
+  /**
    * Update linkify/navigation capabilities used by Markdown rendering.
    */
   updateLinkifyCapabilities?: (json: string) => void;

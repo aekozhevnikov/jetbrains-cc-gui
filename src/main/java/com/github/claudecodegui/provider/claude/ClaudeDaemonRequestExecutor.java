@@ -84,7 +84,7 @@ class ClaudeDaemonRequestExecutor {
 
                 boolean hasAttachments = attachments != null && !attachments.isEmpty() && params.has("attachments");
                 params.addProperty("executionScope", callback.executionScope());
-                params.add("env", ClaudeBridgeUtils.buildDaemonEnv(cwd));
+                params.add("env", ClaudeBridgeUtils.buildDaemonEnv(cwd, null));
 
                 String method = hasAttachments ? "claude.sendWithAttachments" : "claude.send";
                 log.info("[DaemonExecutor] Sending via daemon: " + method);

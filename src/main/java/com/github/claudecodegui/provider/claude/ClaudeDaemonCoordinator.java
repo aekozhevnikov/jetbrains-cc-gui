@@ -203,6 +203,17 @@ class ClaudeDaemonCoordinator {
         params.addProperty("model", "");
         params.addProperty("streaming", true);
         params.addProperty("projectTrusted", projectTrusted);
+
+        // Add envFile if configured
+        String envFile = null;
+        try {
+            envFile = new CodemossSettingsService().getEnvFile(cwd);
+        } catch (IOException e) {
+            // Ignore, will use auto-discovery
+        }
+        if (envFile != null && !envFile.isEmpty() && !CodemossSettingsService.isEnvFileDisabled(envFile)) {
+            params.addProperty("envFile", envFile);
+        }
         return params;
     }
 
@@ -233,7 +244,7 @@ class ClaudeDaemonCoordinator {
                 }
 
                 JsonObject params = buildPreconnectParams(cwd, sessionId, runtimeSessionEpoch, projectTrusted);
-                params.add("env", ClaudeBridgeUtils.buildDaemonEnv(cwd));
+                params.add("env", ClaudeBridgeUtils.buildDaemonEnv(cwd, null));
 
                 CompletableFuture<Boolean> preconnectFuture = daemon.sendCommand(
                         "claude.preconnect",

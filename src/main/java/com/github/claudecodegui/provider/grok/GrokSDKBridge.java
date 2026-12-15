@@ -1213,6 +1213,58 @@ public class GrokSDKBridge extends BaseSDKBridge {
     }
 
     /**
+     * Resolve the env file path for the given project directory.
+     * Mirrors the logic from fix-env-file-rebase-v2: auto-discovery, explicit config, disabled sentinel.
+     *
+     * @param cwd the project directory (may be null)
+     * @return resolved absolute env file path, {@code CodemossSettingsService.ENV_FILE_DISABLED} for explicit opt-out, or {@code null} for auto-discovery
+     */
+    private String resolveEnvFile(String cwd) {
+        String envFile;
+        try {
+            envFile = settingsService.getEnvFile(cwd);
+        } catch (IOException e) {
+            LOG.warn("[GrokSDKBridge.resolveEnvFile] Failed to read env file config: " + e.getMessage());
+            return null;
+        }
+
+        if (CodemossSettingsService.isEnvFileDisabled(envFile)) {
+            LOG.debug("[GrokSDKBridge.resolveEnvFile] env file explicitly disabled for cwd=" + cwd);
+            return CodemossSettingsService.ENV_FILE_DISABLED;
+        }
+
+        if (envFile == null) {
+            // Auto-discovery: check for .env in the project root
+            String projectDir = EnvFileResolver.resolveProjectDir(cwd);
+            if (projectDir != null) {
+                java.io.File discovered = new java.io.File(projectDir, ".env");
+                if (discovered.exists() && discovered.isFile()) {
+                    LOG.debug("[GrokSDKBridge.resolveEnvFile] auto-discovered default .env at " + discovered.getAbsolutePath());
+                    return PathUtils.normalizeAbsolute(discovered.getPath());
+                }
+                LOG.debug("[GrokSDKBridge.resolveEnvFile] no env file configured and no .env found in project dir");
+            } else {
+                LOG.debug("[GrokSDKBridge.resolveEnvFile] envFile is null and no project dir for default discovery");
+            }
+            return null;
+        }
+
+        // Resolve relative paths against project directory
+        java.io.File envFileObj = new java.io.File(envFile);
+        if (!envFileObj.isAbsolute()) {
+            String projectDir = EnvFileResolver.resolveProjectDir(cwd);
+            if (projectDir == null) {
+                LOG.debug("[GrokSDKBridge.resolveEnvFile] refusing to resolve relative env file without a project dir");
+                return null;
+            }
+            envFileObj = new java.io.File(projectDir, envFile);
+        }
+        String resolved = PathUtils.normalizeAbsolute(envFileObj.getPath());
+        LOG.debug("[GrokSDKBridge.resolveEnvFile] envFile=" + resolved);
+        return resolved;
+    }
+
+    /**
      * Session messages from Grok CLI on-disk history
      * ({@code $GROK_HOME/sessions}, default {@code ~/.grok/sessions}).
      */

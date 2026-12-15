@@ -1,6 +1,9 @@
 package com.github.claudecodegui.provider.claude;
 
 import com.google.gson.JsonObject;
+import com.github.claudecodegui.settings.CodemossSettingsService;
+import com.github.claudecodegui.provider.common.EnvFileResolver;
+import com.github.claudecodegui.util.PathUtils;
 import com.intellij.openapi.diagnostic.Logger;
 
 import java.io.File;
@@ -21,12 +24,51 @@ final class ClaudeBridgeUtils {
      * Used by both {@link ClaudeDaemonCoordinator} and {@link ClaudeDaemonRequestExecutor}.
      */
     static JsonObject buildDaemonEnv(String cwd) {
+        return buildDaemonEnv(cwd, null);
+    }
+
+    /**
+     * Build the environment variables block sent to the daemon process.
+     * Includes the envFile if configured for the project.
+     *
+     * @param cwd the project directory
+     * @param envFile the resolved env file path (or null to auto-resolve)
+     * @return environment variables JSON object
+     */
+    static JsonObject buildDaemonEnv(String cwd, String envFile) {
         JsonObject envVars = new JsonObject();
         envVars.addProperty("CLAUDE_USE_STDIN", "true");
         if (isValidCwd(cwd)) {
             envVars.addProperty("IDEA_PROJECT_PATH", cwd);
             envVars.addProperty("PROJECT_PATH", cwd);
         }
+
+        // Resolve envFile if not provided
+        String resolvedEnvFile = envFile;
+        if (resolvedEnvFile == null) {
+            try {
+                resolvedEnvFile = new CodemossSettingsService().getEnvFile(cwd);
+            } catch (IOException e) {
+                // Ignore, will use auto-discovery
+            }
+        }
+
+        if (resolvedEnvFile != null && !resolvedEnvFile.isEmpty()
+                && !CodemossSettingsService.isEnvFileDisabled(resolvedEnvFile)) {
+            // Resolve relative paths
+            java.io.File envFileObj = new java.io.File(resolvedEnvFile);
+            if (!envFileObj.isAbsolute()) {
+                String projectDir = EnvFileResolver.resolveProjectDir(cwd);
+                if (projectDir != null) {
+                    envFileObj = new java.io.File(projectDir, resolvedEnvFile);
+                }
+            }
+            if (envFileObj != null && envFileObj.exists() && envFileObj.isFile()) {
+                String normalized = PathUtils.normalizeAbsolute(envFileObj.getPath());
+                envVars.addProperty("envFile", normalized);
+            }
+        }
+
         return envVars;
     }
 

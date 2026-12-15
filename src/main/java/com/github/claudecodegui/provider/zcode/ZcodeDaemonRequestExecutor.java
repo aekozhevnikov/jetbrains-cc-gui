@@ -4,9 +4,11 @@ import com.github.claudecodegui.session.ClaudeSession;
 import com.github.claudecodegui.provider.common.DaemonBridge;
 import com.github.claudecodegui.provider.common.MessageCallback;
 import com.github.claudecodegui.provider.common.SDKResult;
+import com.github.claudecodegui.settings.CodemossSettingsService;
 import com.google.gson.JsonObject;
 import com.intellij.openapi.diagnostic.Logger;
 
+import java.io.IOException;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -53,6 +55,14 @@ class ZcodeDaemonRequestExecutor {
             long startTime = System.currentTimeMillis();
 
             try {
+                // Resolve env file for this project
+                String envFile = null;
+                try {
+                    envFile = new CodemossSettingsService().getEnvFile(cwd);
+                } catch (IOException e) {
+                    log.debug("[ZcodeDaemonRequestExecutor] Failed to resolve env file: " + e.getMessage());
+                }
+
                 JsonObject params = bridge.buildStdinPayloadForDaemon(
                         message,
                         sessionId,
@@ -68,7 +78,16 @@ class ZcodeDaemonRequestExecutor {
                         reasoningEffort
                 );
 
-                params.add("env", new JsonObject()); // daemon will merge base env
+                // Add envFile to params.env if configured
+                if (envFile != null && !envFile.isEmpty() && !CodemossSettingsService.isEnvFileDisabled(envFile)) {
+                    JsonObject envObj = params.has("env") && params.get("env").isJsonObject()
+                            ? params.getAsJsonObject("env") : new JsonObject();
+                    envObj.addProperty("envFile", envFile);
+                    params.add("env", envObj);
+                    log.debug("[ZcodeDaemonRequestExecutor] envFile set in daemon env=" + envFile);
+                } else {
+                    log.info("[ZcodeDaemonRequestExecutor] envFile is null/empty — not adding to daemon env");
+                }
 
                 log.info("[ZcodeDaemonExecutor] Sending via daemon: zcode.send");
 

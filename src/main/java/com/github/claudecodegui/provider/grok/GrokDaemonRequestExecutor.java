@@ -44,6 +44,9 @@ class GrokDaemonRequestExecutor {
             String reasoningEffort,
             MessageCallback callback
     ) {
+        // Resolve env file for this project
+        String envFile = bridge.resolveEnvFile(cwd);
+
         return CompletableFuture.supplyAsync(() -> {
             SDKResult result = new SDKResult();
             StringBuilder assistantContent = new StringBuilder();
@@ -68,7 +71,18 @@ class GrokDaemonRequestExecutor {
                         reasoningEffort
                 );
 
-                params.add("env", new JsonObject()); // daemon will merge base env
+                // Add envFile to params.env if configured
+                if (envFile != null && !envFile.isEmpty() && !CodemossSettingsService.isEnvFileDisabled(envFile)) {
+                    JsonObject envObj = params.has("env") && params.get("env").isJsonObject()
+                            ? params.getAsJsonObject("env") : new JsonObject();
+                    envObj.addProperty("envFile", envFile);
+                    params.add("env", envObj);
+                    log.debug("[GrokDaemonRequestExecutor] envFile set in daemon env=" + envFile);
+                } else {
+                    log.info("[GrokDaemonRequestExecutor] envFile is null/empty — not adding to daemon env");
+                }
+
+                log.info("[GrokDaemonExecutor] Sending via daemon: grok.send");
 
                 log.info("[GrokDaemonExecutor] Sending via daemon: grok.send");
 
