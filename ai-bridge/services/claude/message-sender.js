@@ -111,7 +111,7 @@ function buildQueryOptions({ workingDirectory, permissionMode, sdkModelName, max
     // true when using permissionMode: 'bypassPermissions'"). Without it a future SDK
     // version could silently drop bypass and change permission behavior.
     ...(permissionMode === 'bypassPermissions' && { allowDangerouslySkipPermissions: true }),
-    ...(mcpServers && { mcpServers }),
+    ...(mcpServers && { mcpServers, strictMcpConfig: true }),
     ...claudeCliSdkOptions(claudeCliOverride, { stderr }),
     systemPrompt: {
       type: 'preset',

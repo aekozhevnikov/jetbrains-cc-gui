@@ -68,6 +68,14 @@ export interface McpServer {
   docs?: string;
   /** Whether enabled (legacy format compatibility) */
   enabled?: boolean;
+  /** Source of the server: 'project' for .mcp.json, 'global' for ~/.claude.json, 'codex' for Codex */
+  source?: 'project' | 'global' | 'codex';
+  /** Approval status for project-scoped .mcp.json servers */
+  approvalStatus?: 'approved' | 'pending' | 'rejected';
+  /** Whether the trust behind the approval is git-verified */
+  trustVerified?: boolean;
+  /** SHA256 fingerprint of the approved server spec */
+  fingerprint?: string;
   /** Allow extension fields */
   [key: string]: any;
 }
