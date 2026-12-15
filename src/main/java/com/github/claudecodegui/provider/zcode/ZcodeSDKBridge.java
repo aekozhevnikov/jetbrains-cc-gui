@@ -9,8 +9,15 @@ import com.github.claudecodegui.provider.common.BaseSDKBridge;
 import com.github.claudecodegui.provider.common.DaemonBridge;
 import com.github.claudecodegui.provider.common.MessageCallback;
 import com.github.claudecodegui.provider.common.SDKResult;
-import com.github.claudecodegui.session.ClaudeSession;
+import com.github.claudecodegui.provider.common.EnvFileResolver;
+import com.github.claudecodegui.settings.CodemossSettingsService;
+import com.github.claudecodegui.util.PathUtils;
+import com.github.claudecodegui.util.PlatformUtils;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
+import com.intellij.openapi.diagnostic.Logger;
 
+import java.io.IOException;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -18,6 +25,10 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 
 /**
  * ZCode SDK bridge (Claude-template architecture, mirrors GrokSDKBridge).
@@ -67,6 +78,17 @@ public class ZcodeSDKBridge extends BaseSDKBridge {
         env.put("CI", "1");
         // No credentials here: the Node layer resolves ZCode auth from the
         // desktop client's own config (see ai-bridge zcode-config.js).
+
+        // Add envFile to process environment for per-process mode
+        String envFile = null;
+        try {
+            envFile = new CodemossSettingsService().getEnvFile(null);
+        } catch (IOException e) {
+            LOG.debug("[ZcodeSDKBridge] Failed to read env file config: " + e.getMessage());
+        }
+        if (envFile != null && !envFile.isEmpty() && !CodemossSettingsService.isEnvFileDisabled(envFile)) {
+            env.put("envFile", envFile);
+        }
     }
 
     @Override
@@ -787,6 +809,17 @@ public class ZcodeSDKBridge extends BaseSDKBridge {
                 attArr.add(o);
             }
             stdinInput.add("attachments", attArr);
+        }
+
+        // Add envFile if configured
+        String envFile = null;
+        try {
+            envFile = new CodemossSettingsService().getEnvFile(cwd);
+        } catch (IOException e) {
+            LOG.debug("[ZcodeSDKBridge] Failed to read env file config: " + e.getMessage());
+        }
+        if (envFile != null && !envFile.isEmpty() && !CodemossSettingsService.isEnvFileDisabled(envFile)) {
+            stdinInput.addProperty("envFile", envFile);
         }
         return stdinInput;
     }

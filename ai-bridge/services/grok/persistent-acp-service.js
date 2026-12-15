@@ -47,6 +47,7 @@ import {
 import { billingToCapacity } from './grok-billing.js';
 import { createHash } from 'node:crypto';
 import { stat } from 'node:fs/promises';
+import { loadEnvFile, applyEnvFileVars } from '../../utils/envLoader.js';
 
 export { buildGrokContextUsagePayload, extractUsedTokens };
 
@@ -229,6 +230,25 @@ async function createRuntime(params, { log } = {}) {
     } else {
       return existing;
     }
+  }
+
+  const workCwd = (params.cwd || '').trim() || process.cwd();
+
+  // Load env file if provided in params (from Java side via daemon)
+  const envFile = params.options?.envFile || params.envFile || null;
+  if (envFile) {
+    // Security: validate envFile path against project cwd to prevent path
+    // traversal. baseDir may legitimately be null; loadEnvFile then fails closed.
+    const baseDir = params.options?.cwd || process.env.IDEA_PROJECT_PATH || null;
+    console.log('[GROK-ACP] loading env file for runtime (baseDir %s)', baseDir ? 'known' : 'MISSING');
+    const envVars = await loadEnvFile(envFile, baseDir);
+    // Apply env vars to process.env, recording prior values for restore
+    const { applied, skipped } = applyEnvFileVars(envVars, { savedEnv: runtime.savedEnv || (runtime.savedEnv = {}) });
+    console.log(
+      '[GROK-ACP] env file applied %d vars (%s), skipped %d (%s)',
+      applied.length, applied.join(', '),
+      skipped.length, skipped.join(', ')
+    );
   }
 
   const workCwd = (params.cwd || '').trim() || process.cwd();

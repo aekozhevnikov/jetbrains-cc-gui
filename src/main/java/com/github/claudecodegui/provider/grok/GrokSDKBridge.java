@@ -123,6 +123,17 @@ public class GrokSDKBridge extends BaseSDKBridge {
             effectiveBase = resolveEffectiveBaseUrl(authMethod);
         }
         applyBaseUrlEnv(env, authMethod, effectiveBase);
+
+        // Add envFile to process environment for per-process mode
+        String envFile = null;
+        try {
+            envFile = settingsService.getEnvFile(null);
+        } catch (IOException e) {
+            LOG.debug("[GrokSDKBridge] Failed to read env file config: " + e.getMessage());
+        }
+        if (envFile != null && !envFile.isEmpty() && !CodemossSettingsService.isEnvFileDisabled(envFile)) {
+            env.put("envFile", envFile);
+        }
     }
 
     /**
@@ -1208,6 +1219,12 @@ public class GrokSDKBridge extends BaseSDKBridge {
                 attArr.add(o);
             }
             stdinInput.add("attachments", attArr);
+        }
+
+        // Add envFile if configured
+        String envFile = resolveEnvFile(cwd);
+        if (envFile != null && !envFile.isEmpty() && !CodemossSettingsService.isEnvFileDisabled(envFile)) {
+            stdinInput.addProperty("envFile", envFile);
         }
         return stdinInput;
     }
