@@ -10,11 +10,14 @@ import com.github.claudecodegui.provider.common.HistoryCancellation;
 import com.github.claudecodegui.provider.common.DaemonBridge;
 import com.github.claudecodegui.provider.common.MessageCallback;
 import com.github.claudecodegui.provider.common.SDKResult;
+import com.github.claudecodegui.provider.common.EnvFileResolver;
 import com.github.claudecodegui.provider.common.SessionHistoryNotFoundException;
 import com.github.claudecodegui.session.ClaudeSession;
 import com.github.claudecodegui.settings.CodemossSettingsService;
+import com.github.claudecodegui.util.PathUtils;
 import com.github.claudecodegui.util.PlatformUtils;
 
+import java.io.IOException;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -1236,7 +1239,7 @@ public class GrokSDKBridge extends BaseSDKBridge {
      * @param cwd the project directory (may be null)
      * @return resolved absolute env file path, {@code CodemossSettingsService.ENV_FILE_DISABLED} for explicit opt-out, or {@code null} for auto-discovery
      */
-    private String resolveEnvFile(String cwd) {
+    String resolveEnvFile(String cwd) {
         String envFile;
         try {
             envFile = settingsService.getEnvFile(cwd);

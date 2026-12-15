@@ -7,6 +7,7 @@ import com.github.claudecodegui.util.PathUtils;
 import com.intellij.openapi.diagnostic.Logger;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 
 /**

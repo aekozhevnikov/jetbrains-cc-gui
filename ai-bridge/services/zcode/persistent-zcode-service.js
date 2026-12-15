@@ -20,6 +20,36 @@ import {
   buildRuntimeModel,
   PLUGIN_PERSONAL_PROVIDER_ID,
 } from './zcode-config.js';
+import { loadEnvFile, applyEnvFileVars } from '../../utils/envLoader.js';
+
+// Env values overwritten by the project env file for the current client
+// generation; restored when the client is closed/replaced so a stale .env
+// never leaks into the next workspace's child environment.
+let envFileSavedEnv = null;
+
+/**
+ * Load the Java-resolved env file for this workspace, trust-gated like the
+ * Claude/Grok runtimes. Applied vars land in process.env before the
+ * app-server child spawns (the client inherits process.env at start).
+ */
+async function applyRequestEnvFile(params, cwd) {
+  const envFile = params?.envFile || params?.env?.envFile || null;
+  if (!envFile || params?.projectTrusted !== true) return;
+  const envVars = await loadEnvFile(envFile, cwd);
+  envFileSavedEnv = {};
+  const { applied, skipped } = applyEnvFileVars(envVars, { savedEnv: envFileSavedEnv });
+  console.log('[ZCODE] env file applied %d vars (%s), skipped %d (%s)',
+    applied.length, applied.join(', '), skipped.length, skipped.join(', '));
+}
+
+function restoreEnvFileVars() {
+  if (!envFileSavedEnv) return;
+  for (const [key, prior] of Object.entries(envFileSavedEnv)) {
+    if (prior === undefined) delete process.env[key];
+    else process.env[key] = prior;
+  }
+  envFileSavedEnv = null;
+}
 
 // =============================================================================
 // State
@@ -65,6 +95,7 @@ function ensureClient(cwd) {
   if (client?.alive && clientCwd === cwd && isDeepStrictEqual(client.activeProvider, activeProvider)) return client;
   if (client) {
     try { client.close(); } catch { /* already dead */ }
+    restoreEnvFileVars();
     client = null;
     activatedSessions.clear();
     subscribedSessions.clear();
@@ -396,6 +427,10 @@ export async function sendMessagePersistent(params = {}) {
   const permissionMode = params.permissionMode || 'default';
   const zcodeMode = normalizeZcodeMode(permissionMode);
 
+  // Env file must be applied BEFORE ensureClient spawns the app-server child
+  // (it inherits process.env at start); if the client is already warm for this
+  // cwd the vars still land in process.env for terminal children.
+  await applyRequestEnvFile(params, cwd);
   const cli = ensureClient(cwd);
   const workspace = workspaceFor(cwd);
 
@@ -549,6 +584,7 @@ export async function setPermissionModePersistent(params = {}) {
 
 export async function preconnectPersistent(params = {}) {
   const cwd = (params.cwd || process.cwd()).trim() || process.cwd();
+  await applyRequestEnvFile(params, cwd);
   ensureClient(cwd);
   return { preconnected: true };
 }
@@ -566,6 +602,7 @@ export async function resetRuntimePersistent(params = {}) {
   } else {
     if (client) {
       try { client.close(); } catch { /* ignore */ }
+      restoreEnvFileVars();
       client = null;
       clientCwd = null;
     }
@@ -586,6 +623,7 @@ export async function shutdownPersistentRuntimes() {
   settleActiveTurn(false, 'Daemon shutting down');
   if (client) {
     try { client.close(); } catch { /* ignore */ }
+    restoreEnvFileVars();
     client = null;
     clientCwd = null;
   }

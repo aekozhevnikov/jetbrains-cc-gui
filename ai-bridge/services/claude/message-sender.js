@@ -50,6 +50,20 @@ import { projectTrustFor, settingSourcesFor } from './project-trust.js';
 import { getClaudeCliPathOverride, claudeCliSdkOptions } from '../../utils/claude-cli-path.js';
 import { buildSessionClaudeConfig, buildSessionClaudeSettingsOverride } from '../../config/session-supplier.js';
 import { createUltracodeQuery, withUltracodeSetting } from './ultracode.js';
+import { loadEnvFile, applyEnvFileVars } from '../../utils/envLoader.js';
+
+/**
+ * Load the Java-resolved env file into process.env before a per-process send.
+ * Trust-gated identically to the daemon runtime: only trusted projects load a
+ * repository .env. Returns only var names (never values) for logging.
+ */
+async function applyRequestEnvFile(envFile, workingDirectory, trusted) {
+  if (!envFile || trusted !== true) return;
+  const envVars = await loadEnvFile(envFile, workingDirectory);
+  const { applied, skipped } = applyEnvFileVars(envVars);
+  console.log('[MESSAGE] env file applied %d vars (%s), skipped %d (%s)',
+    applied.length, applied.join(', '), skipped.length, skipped.join(', '));
+}
 
 // ========== Internal helpers for deduplication ==========
 
@@ -79,7 +93,7 @@ function resolveThinkingConfig(settings) {
 /**
  * Build query options object shared by both send functions.
  */
-function buildQueryOptions({ workingDirectory, permissionMode, sdkModelName, maxThinkingTokens, streamingEnabled, systemPromptAppend, preToolUseHook, sdkStderrLines, mcpServers, modelId, settingsEnv, resolvedModelId, ultracode, childEnv, projectTrusted }) {
+function buildQueryOptions({ workingDirectory, permissionMode, sdkModelName, maxThinkingTokens, streamingEnabled, systemPromptAppend, preToolUseHook, sdkStderrLines, mcpServers, modelId, settingsEnv, resolvedModelId, ultracode, childEnv, projectTrusted, envFile }) {
   const claudeCliOverride = getClaudeCliPathOverride();
   const stderr = (data) => {
     try {
@@ -112,6 +126,9 @@ function buildQueryOptions({ workingDirectory, permissionMode, sdkModelName, max
     // version could silently drop bypass and change permission behavior.
     ...(permissionMode === 'bypassPermissions' && { allowDangerouslySkipPermissions: true }),
     ...(mcpServers && { mcpServers, strictMcpConfig: true }),
+    // Env file is loaded into process.env by the caller before query() (see
+    // sendMessage/sendMessageWithAttachments); never forwarded to the SDK.
+    ...(envFile ? { envFile, projectTrusted: !!projectTrusted } : {}),
     ...claudeCliSdkOptions(claudeCliOverride, { stderr }),
     systemPrompt: {
       type: 'preset',
@@ -501,7 +518,7 @@ export const __testing = { handleSendError, buildQueryOptions };
  * @param {string} agentPrompt - Agent prompt (optional)
  * @param {boolean} streaming - Whether to enable streaming (optional, defaults to config value)
  */
-export async function sendMessage(message, resumeSessionId = null, cwd = null, permissionMode = null, model = null, openedFiles = null, agentPrompt = null, streaming = null, disableThinking = false, reasoningEffort = null, ultracode = undefined, supplierId = null, projectTrusted = false) {
+export async function sendMessage(message, resumeSessionId = null, cwd = null, permissionMode = null, model = null, openedFiles = null, agentPrompt = null, streaming = null, disableThinking = false, reasoningEffort = null, ultracode = undefined, supplierId = null, projectTrusted = false, envFile = null) {
   console.log('[DIAG] ========== sendMessage() START ==========');
   console.log('[DIAG] params:', { msgLen: message ? message.length : 0, resumeSessionId: resumeSessionId || '(new)', cwd, permissionMode, model });
 
@@ -542,8 +559,9 @@ export async function sendMessage(message, resumeSessionId = null, cwd = null, p
 
     const preToolUseHook = createPreToolUseHook(effectivePermissionMode, workingDirectory);
     const trusted = projectTrustFor(projectTrusted, cwd, workingDirectory);
+    await applyRequestEnvFile(envFile, workingDirectory, trusted);
     const mcpServers = await loadMcpServersConfigAsRecord(workingDirectory, trusted);
-    const options = buildQueryOptions({ workingDirectory, permissionMode: effectivePermissionMode, sdkModelName, maxThinkingTokens, streamingEnabled, systemPromptAppend, preToolUseHook, sdkStderrLines, mcpServers, modelId: model, settingsEnv: settings?.env, resolvedModelId: resolvedModel, ultracode, childEnv: supplier?.env, projectTrusted: trusted });
+    const options = buildQueryOptions({ workingDirectory, permissionMode: effectivePermissionMode, sdkModelName, maxThinkingTokens, streamingEnabled, systemPromptAppend, preToolUseHook, sdkStderrLines, mcpServers, modelId: model, settingsEnv: settings?.env, resolvedModelId: resolvedModel, ultracode, childEnv: supplier?.env, projectTrusted: trusted, envFile });
     options.settings = buildSessionClaudeSettingsOverride(supplier, options.settings);
 
     if (normalizedReasoningEffort) {
@@ -627,8 +645,9 @@ export async function sendMessageWithAttachments(message, resumeSessionId = null
     console.log('[DEBUG] (withAttachments) Config:', { normalizedPermissionMode, alwaysThinkingEnabled, maxThinkingTokens, streamingEnabled, reasoningEffort });
 
     const trusted = projectTrustFor(stdinData?.projectTrusted, cwd, workingDirectory);
+    await applyRequestEnvFile(stdinData?.envFile || stdinData?.env?.envFile || null, workingDirectory, trusted);
     const mcpServers = await loadMcpServersConfigAsRecord(workingDirectory, trusted);
-    const options = buildQueryOptions({ workingDirectory, permissionMode: normalizedPermissionMode, sdkModelName, maxThinkingTokens, streamingEnabled, systemPromptAppend, preToolUseHook, sdkStderrLines, mcpServers, modelId: model, settingsEnv: settings?.env, resolvedModelId: resolvedAttachModel, ultracode: stdinData?.ultracode, childEnv: supplier?.env, projectTrusted: trusted });
+    const options = buildQueryOptions({ workingDirectory, permissionMode: normalizedPermissionMode, sdkModelName, maxThinkingTokens, streamingEnabled, systemPromptAppend, preToolUseHook, sdkStderrLines, mcpServers, modelId: model, settingsEnv: settings?.env, resolvedModelId: resolvedAttachModel, ultracode: stdinData?.ultracode, childEnv: supplier?.env, projectTrusted: trusted, envFile: stdinData?.envFile || stdinData?.env?.envFile || null });
     options.settings = buildSessionClaudeSettingsOverride(supplier, options.settings);
 
     if (reasoningEffort) {

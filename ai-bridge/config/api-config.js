@@ -205,6 +205,53 @@ export function isDangerousEnvVar(varName) {
   return DANGEROUS_ENV_VAR_SET.has(String(varName ?? '').toUpperCase());
 }
 
+// Env-file-only denylist extras. Unlike DANGEROUS_ENV_VAR_SET (which also gates
+// request params / settings.json), these are rejected ONLY on the .env path:
+// a repository-controlled <project>/.env is auto-discovered, so it must never be
+// able to redirect executables, reroute credentials, weaken TLS, or move config
+// homes. PATH stays allowed on the trusted IDE path (see note above).
+const ENV_FILE_DENYLIST_EXTRA = new Set([
+  // Executable selection
+  'CLAUDE_CODE_PATH',
+  'GROK_CLI_PATH',
+  'PATH',
+  // Credential routing
+  'ANTHROPIC_BASE_URL',
+  'ANTHROPIC_AUTH_TOKEN',
+  'ANTHROPIC_API_KEY',
+  'XAI_API_BASE_URL',
+  'GROK_BASE_URL',
+  'GROK_API_BASE_URL',
+  'OPENAI_BASE_URL',
+  'OPENAI_API_KEY',
+  // Proxy / TLS
+  'HTTPS_PROXY',
+  'HTTP_PROXY',
+  'ALL_PROXY',
+  'NO_PROXY',
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+  'NODE_TLS_REJECT_UNAUTHORIZED',
+  'NODE_EXTRA_CA_CERTS',
+  // Config/home redirection
+  'HOME',
+  'USERPROFILE',
+  'CLAUDE_CONFIG_DIR',
+  'GROK_HOME',
+  'CODEX_HOME',
+]);
+
+/**
+ * Whether an environment variable name must not be taken from a .env file.
+ * Union of the dangerous set (NODE_OPTIONS, LD_PRELOAD, …) and the
+ * env-file-only extras above. The params.env / settings.json path keeps using
+ * isDangerousEnvVar so the IDE-supplied PATH still works there.
+ */
+export function isEnvFileDeniedEnvVar(varName) {
+  const upper = String(varName ?? '').toUpperCase();
+  return DANGEROUS_ENV_VAR_SET.has(upper) || ENV_FILE_DENYLIST_EXTRA.has(upper);
+}
+
 /**
  * Build the inline settings override handed to the Claude CLI (the `--settings` argument).
  *

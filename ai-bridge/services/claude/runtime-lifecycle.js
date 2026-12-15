@@ -243,7 +243,12 @@ export function buildRuntimeSignature(options, systemPromptAppend, streamingEnab
     // (default/plan/acceptEdits/auto) need no launch flag and keep applying live via
     // setPermissionMode, so they intentionally do NOT change the signature.
     bypassPermissions: options.permissionMode === 'bypassPermissions',
-    settingSources: options.settingSources || []
+    settingSources: options.settingSources || [],
+    // Env file path + content fingerprint are frozen at spawn (loadEnvFile runs
+    // inside createRuntime). Without them an edited .env would never reach the
+    // live CLI subprocess (maintainer review, round 1).
+    envFile: options.envFile || '',
+    envFileFingerprint: options.envFileFingerprint || ''
   };
   return JSON.stringify(material);
 }
@@ -381,6 +386,15 @@ export async function disposeRuntime(runtime, callbacks) {
       runtime.closeError = err;
       console.error('[LIFECYCLE] query.close() failed:', err?.message || err);
     } finally {
+      // Restore process.env values the env file overwrote (recorded by
+      // applyEnvFileVars into runtime.savedEnv at spawn).
+      if (runtime.savedEnv) {
+        for (const [key, prior] of Object.entries(runtime.savedEnv)) {
+          if (prior === undefined) delete process.env[key];
+          else process.env[key] = prior;
+        }
+        runtime.savedEnv = null;
+      }
       runtime.disposeSettled = true;
       removeRuntime(runtime, callbacks?.removeSession);
       clearActiveTurnRuntimeIf(runtime);
@@ -429,27 +443,6 @@ async function createRuntime(requestContext, callbacks) {
   const queryFn = await ensureQueryFn();
   const initialPermissionMode = normalizePermissionMode(requestContext.permissionMode);
 
-  // Load env file if provided in requestContext (from Java side via daemon)
-  const envFile = requestContext.options?.envFile || requestContext.envFile || null;
-  if (envFile) {
-    // Security: validate envFile path against project cwd to prevent path
-    // traversal. baseDir may legitimately be null (the Java bridge can fail to
-    // report a cwd); loadEnvFile then fails closed rather than reading an
-    // arbitrary *.env* path anywhere on disk — see validateEnvFilePath.
-    const baseDir = requestContext.options?.cwd || process.env.IDEA_PROJECT_PATH || null;
-    console.log('[LIFECYCLE] loading env file for runtime (baseDir %s)', baseDir ? 'known' : 'MISSING');
-    const envVars = await loadEnvFile(envFile, baseDir);
-    // Single shared apply site: owns the "only if unset" rule and the
-    // env-file denylist (incl. PATH), and records prior values into savedEnv
-    // so the finally-restore below puts process.env back.
-    const { applied, skipped } = applyEnvFileVars(envVars, { savedEnv: runtime.savedEnv || (runtime.savedEnv = {}) });
-    console.log(
-      '[LIFECYCLE] env file applied %d vars (%s), skipped %d (%s)',
-      applied.length, applied.join(', '),
-      skipped.length, skipped.join(', ')
-    );
-  }
-
   const runtime = {
     closed: false,
     sessionId: requestContext.requestedSessionId || null,
@@ -490,6 +483,29 @@ async function createRuntime(requestContext, callbacks) {
     terminalError: null,
     resumeExpired: false
   };
+
+  // Load env file BEFORE spawning the CLI so its vars are in the child env.
+  // Trust gate: a repository-controlled .env (incl. auto-discovered) loads only
+  // for projects the IDE trusts (options.projectTrusted, set from
+  // settingSources by buildQueryOptions). loadEnvFile additionally validates
+  // the path against the project cwd (fail-closed) and filters the denylist.
+  const envFile = requestContext.options?.envFile || requestContext.envFile || null;
+  if (envFile && requestContext.options?.projectTrusted === true) {
+    const baseDir = requestContext.options?.cwd || process.env.IDEA_PROJECT_PATH || null;
+    console.log('[LIFECYCLE] loading env file for runtime (baseDir %s)', baseDir ? 'known' : 'MISSING');
+    const envVars = await loadEnvFile(envFile, baseDir);
+    // Single shared apply site: owns the "only if unset" rule and the
+    // env-file denylist (incl. PATH), and records prior values into savedEnv
+    // so disposal puts process.env back.
+    const { applied, skipped } = applyEnvFileVars(envVars, { savedEnv: runtime.savedEnv || (runtime.savedEnv = {}) });
+    console.log(
+      '[LIFECYCLE] env file applied %d vars (%s), skipped %d (%s)',
+      applied.length, applied.join(', '),
+      skipped.length, skipped.join(', ')
+    );
+  } else if (envFile) {
+    console.log('[LIFECYCLE] env file skipped: project is not trusted');
+  }
 
   const options = buildRuntimeQueryOptions(runtime, requestContext.options);
 

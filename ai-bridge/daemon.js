@@ -548,6 +548,13 @@ async function processRequest(request, signal) {
 
     // Build stdinData from params (mimics what channel-manager.js does)
     const stdinData = { ...params };
+    // Preserve the env-file pointer: params.env is applied to process.env above,
+    // but the path itself must reach the runtime loaders (which validate it
+    // against the project cwd and apply the denylist). It is consumed there and
+    // never forwarded to the SDK/CLI child env.
+    if (params.envFile || params.env?.envFile) {
+      stdinData.envFile = params.envFile || params.env.envFile;
+    }
     delete stdinData.env; // env is handled separately
 
     if (provider === 'claude' && command === 'send') {

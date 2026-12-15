@@ -173,7 +173,7 @@ function resolveRequestModelState(modelId, settingsEnv) {
   };
 }
 
-function buildQueryOptions(workingDirectory, sdkModelName, permissionMode, maxThinkingTokens, reasoningEffort, streamingEnabled, systemPromptAppend, requestedSessionId, mcpServers, modelId, settingsEnv, resolvedModelId, ultracode, childEnv, projectTrusted) {
+function buildQueryOptions(workingDirectory, sdkModelName, permissionMode, maxThinkingTokens, reasoningEffort, streamingEnabled, systemPromptAppend, requestedSessionId, mcpServers, modelId, settingsEnv, resolvedModelId, ultracode, childEnv, projectTrusted, envFile, envFileFingerprint) {
   const claudeCliOverride = getClaudeCliPathOverride();
   return {
     cwd: workingDirectory,
@@ -182,6 +182,10 @@ function buildQueryOptions(workingDirectory, sdkModelName, permissionMode, maxTh
     maxTurns: 1000,
     enableFileCheckpointing: true,
     env: childEnv ?? buildCliEnv(),
+    // Env file resolved by Java (daemon params). Loaded into process.env by
+    // createRuntime before spawn, gated on projectTrusted there; carried in
+    // options so buildRuntimeSignature can include it (edits rebuild runtime).
+    ...(envFile ? { envFile, envFileFingerprint: envFileFingerprint || '', projectTrusted: !!projectTrusted } : {}),
     settings: withUltracodeSetting(buildWebviewControlledSettingsOverride(modelId, settingsEnv, resolvedModelId), ultracode),
     ...(reasoningEffort && { effort: reasoningEffort }),
     ...(maxThinkingTokens !== undefined && { maxThinkingTokens }),
@@ -266,10 +270,31 @@ async function buildRequestContext(params, withAttachments, overrides = {}) {
   const projectTrusted = projectTrustFor(params.projectTrusted, params.cwd, workingDirectory);
   const mcpServers = await loadMcpServersConfigAsRecord(workingDirectory, projectTrusted);
 
+  // Env file path from Java: top-level param wins, then params.env.envFile
+  // (daemon preserves it on stdinData.envFile — see daemon.js). Fingerprint
+  // of file content (mtime+size hash, no values logged) feeds the runtime
+  // signature so edits rebuild the runtime instead of reusing a stale one.
+  const envFile = params.envFile || params.env?.envFile || null;
+  let envFileFingerprint = '';
+  if (envFile) {
+    try {
+      const { stat } = await import('node:fs/promises');
+      const { createHash } = await import('node:crypto');
+      const st = await stat(envFile);
+      envFileFingerprint = createHash('sha256')
+        .update(`${envFile}|${st.mtimeMs}|${st.size}`)
+        .digest('hex')
+        .slice(0, 16);
+    } catch {
+      envFileFingerprint = 'missing';
+    }
+  }
+
   const options = buildQueryOptions(
     workingDirectory, sdkModelName, permissionMode,
     maxThinkingTokens, reasoningEffort, streamingEnabled, systemPromptAppend, requestedSessionId,
-    mcpServers, modelId, settings?.env, resolvedModelId, params.ultracode, supplier?.env, projectTrusted
+    mcpServers, modelId, settings?.env, resolvedModelId, params.ultracode, supplier?.env, projectTrusted,
+    envFile, envFileFingerprint
   );
   options.settings = buildSessionClaudeSettingsOverride(supplier, options.settings);
 

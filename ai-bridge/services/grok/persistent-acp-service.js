@@ -234,24 +234,28 @@ async function createRuntime(params, { log } = {}) {
 
   const workCwd = (params.cwd || '').trim() || process.cwd();
 
-  // Load env file if provided in params (from Java side via daemon)
-  const envFile = params.options?.envFile || params.envFile || null;
-  if (envFile) {
-    // Security: validate envFile path against project cwd to prevent path
-    // traversal. baseDir may legitimately be null; loadEnvFile then fails closed.
-    const baseDir = params.options?.cwd || process.env.IDEA_PROJECT_PATH || null;
+  // Load env file BEFORE auth resolution so XAI_API_KEY / GROK_AUTH_METHOD from
+  // the file are visible to resolveEffectiveGrokAuth (reviewer round 2: auth ran
+  // first and the OAuth branch then stripped the loaded key). Trust-gated:
+  // only IDE-trusted projects load a repository .env; loadEnvFile additionally
+  // validates containment (fail-closed) and filters the denylist. Prior values
+  // are recorded on the runtime object created below via `savedEnvHolder`.
+  const envFile = params.envFile || params.env?.envFile || null;
+  const savedEnvHolder = { savedEnv: null };
+  if (envFile && params.projectTrusted === true) {
+    const baseDir = workCwd || process.env.IDEA_PROJECT_PATH || null;
     console.log('[GROK-ACP] loading env file for runtime (baseDir %s)', baseDir ? 'known' : 'MISSING');
     const envVars = await loadEnvFile(envFile, baseDir);
-    // Apply env vars to process.env, recording prior values for restore
-    const { applied, skipped } = applyEnvFileVars(envVars, { savedEnv: runtime.savedEnv || (runtime.savedEnv = {}) });
+    savedEnvHolder.savedEnv = {};
+    const { applied, skipped } = applyEnvFileVars(envVars, { savedEnv: savedEnvHolder.savedEnv });
     console.log(
       '[GROK-ACP] env file applied %d vars (%s), skipped %d (%s)',
       applied.length, applied.join(', '),
       skipped.length, skipped.join(', ')
     );
+  } else if (envFile) {
+    console.log('[GROK-ACP] env file skipped: project is not trusted');
   }
-
-  const workCwd = (params.cwd || '').trim() || process.cwd();
   // Resolve OAuth-empty → config.toml api_key before env/auth so ACP does not
   // open device-code login when CLI-native credentials exist.
   const resolvedAuth = resolveEffectiveGrokAuth({
@@ -376,6 +380,8 @@ async function createRuntime(params, { log } = {}) {
       lastUsedTokens: 0,
       /** True once ~/.grok/grok-rules.md has been injected (or session was resumed). */
       globalRulesInjected: Boolean(sessionInfo?.resumed),
+      /** process.env values overwritten by the env file, restored on dispose. */
+      savedEnv: savedEnvHolder.savedEnv,
       createdAt: Date.now(),
       lastUsedAt: Date.now(),
       activeTurnCount: 0,
@@ -396,6 +402,14 @@ async function createRuntime(params, { log } = {}) {
 async function disposeRuntime(runtime) {
   if (!runtime || runtime.closed) return;
   runtime.closed = true;
+  // Restore process.env values the env file overwrote at spawn.
+  if (runtime.savedEnv) {
+    for (const [key, prior] of Object.entries(runtime.savedEnv)) {
+      if (prior === undefined) delete process.env[key];
+      else process.env[key] = prior;
+    }
+    runtime.savedEnv = null;
+  }
   clearActiveIf(runtime);
   try {
     await runtime.client?.close();
