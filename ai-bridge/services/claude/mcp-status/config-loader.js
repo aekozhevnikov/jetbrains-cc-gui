@@ -5,170 +5,276 @@
 
 import { existsSync } from 'fs';
 import { readFile } from 'fs/promises';
-import { join, resolve } from 'path';
-import { getClaudeJsonPath, getPluginClaudeSettingsPath } from '../../../utils/path-utils.js';
+import { join } from 'path';
+import { createHash, timingSafeEqual } from 'crypto';
+import { getClaudeJsonPath, getPluginClaudeSettingsPath, getManagedSettingsPath } from '../../../utils/path-utils.js';
 import { log } from './logger.js';
-import { detectGitTrust } from '../../utils/git-trust.js';
-import { loadEnvFile, applyEnvFileVars } from '../../utils/envLoader.js';
+import { detectGitTrust } from '../../../utils/git-trust.js';
 
-// In-memory cache for project trust status
-const projectTrustCache = new Map();
-
-// Fingerprint storage for approved .mcp.json servers (mirrors Java's enabledMcpjsonServerFingerprints)
-// Maps serverId -> sha256 fingerprint
-const serverFingerprints = new Map();
+// Settings keys for project-scoped .mcp.json approval — must mirror the Java side
+// (McpServerManager) exactly, or the two trust decisions diverge.
+const KEY_ENABLED_MCPJSON_SERVERS = 'enabledMcpjsonServers';
+const KEY_DISABLED_MCPJSON_SERVERS = 'disabledMcpjsonServers';
+const KEY_ENABLE_ALL_PROJECT_MCP = 'enableAllProjectMcpServers';
+const KEY_MCPJSON_SERVER_FINGERPRINTS = 'enabledMcpjsonServerFingerprints';
+const FINGERPRINT_PATTERN = /^[0-9a-f]{64}$/;
 
 /**
- * Check if a project is trusted for .mcp.json server execution.
- * Trust requires: (1) IDE trusts the project, AND (2) git confirms .claude/settings.local.json
- * is untracked and git-ignored.
- * @param {string} cwd - Project directory
- * @returns {Promise<boolean>} true if project is trusted
+ * Read and parse a JSON settings file, tolerating missing/unparseable content.
+ * @returns {Promise<Object|null>} parsed object, or null
  */
-async function isProjectTrusted(cwd) {
-  if (!cwd) return false;
-
-  // Check cache first
-  const cached = projectTrustCache.get(cwd);
-  if (cached !== undefined) return cached;
-
-  if (!cwd) return false;
-
+async function readJsonObjectIfExists(filePath, label) {
+  if (!filePath || !existsSync(filePath)) return null;
   try {
-    // Step 1: Find git root
-    let current = cwd;
-    const root = resolve('/');
-    let gitRoot = null;
-
-    while (true) {
-      try {
-        const gitDir = join(current, '.git');
-        const { stat } = await import('fs/promises');
-        const stat = await stat(join(current, '.git'));
-        if (stat.isDirectory() || stat.isFile()) {
-          gitRoot = current;
-          break;
-        }
-      } catch {
-        // Not found, continue up
-      }
-
-      if (current === resolve('/')) break;
-      current = resolve(current, '..');
-    }
-
-    if (!gitRoot) return false;
-
-    // Check .claude/settings.local.json trust
-    const settingsLocalPath = join(gitRoot, '.claude', 'settings.local.json');
-    const trustVerdict = await detectGitTrust(gitRoot, settingsLocalPath);
-    const trusted = trustVerdict.isTrusted();
-
-    // Cache result
-    projectTrustCache.set(cwd, trusted);
-    return trusted;
-  } catch (error) {
-    return false;
+    const parsed = JSON.parse(await readFile(filePath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    return parsed;
+  } catch (e) {
+    log('warn', `[MCP Config] Failed to read ${label}:`, e.message);
+    return null;
   }
 }
 
+function readStringListSetting(settings, key, target) {
+  const value = settings?.[key];
+  if (!Array.isArray(value)) return;
+  for (const item of value) {
+    if (typeof item === 'string' && item) target.add(item);
+  }
+}
+
+function readFingerprintSetting(settings, target) {
+  const value = settings?.[KEY_MCPJSON_SERVER_FINGERPRINTS];
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return;
+  for (const [serverId, digest] of Object.entries(value)) {
+    if (typeof digest === 'string' && FINGERPRINT_PATTERN.test(digest)) {
+      target.set(serverId, digest);
+    }
+  }
+}
+
+function readBooleanSetting(settings, key) {
+  return settings?.[key] === true;
+}
+
 /**
- * Compute a stable fingerprint for a server configuration.
- * Covers all execution-affecting fields: command, args, cwd, env, headers.
- * @param {Object} serverConfig - Server configuration
- * @returns {string} sha256 fingerprint
+ * Compute the sha256 fingerprint of a raw .mcp.json server entry.
+ * Must produce byte-identical input to the Java canonical form
+ * (McpServerManager.fingerprintOfServerSpec): fixed field order
+ * type/command/url/cwd, args as-is, env/headers with sorted keys,
+ * Gson-style JSON without HTML escaping.
+ * @param {Object} rawSpec - raw .mcp.json entry (may have a nested `server` object)
+ * @returns {string} lowercase hex digest
  */
-async function computeServerFingerprint(serverConfig) {
-  const { createHash } = await import('crypto');
-  const canonical = JSON.stringify({
-    command: serverConfig.command || '',
-    args: serverConfig.args || [],
-    cwd: serverConfig.cwd || '',
-    env: serverConfig.env || {},
-    headers: serverConfig.headers || {},
-    type: serverConfig.type || 'stdio',
-    url: serverConfig.url || ''
-  }, Object.keys(serverConfig).sort());
-  return createHash('sha256').update(canonical).digest('hex');
+export function fingerprintOfServerSpec(rawSpec) {
+  const spec = rawSpec && typeof rawSpec === 'object' ? rawSpec : {};
+  const effective = spec.server && typeof spec.server === 'object' && !Array.isArray(spec.server)
+    ? spec.server
+    : spec;
+
+  const str = (v) => (typeof v === 'string' ? v : '');
+  const canonical = {
+    type: str(effective.type),
+    command: str(effective.command),
+    url: str(effective.url),
+    cwd: str(effective.cwd),
+  };
+  if (Array.isArray(effective.args)) {
+    canonical.args = effective.args;
+  }
+  for (const field of ['env', 'headers']) {
+    const value = effective[field];
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      const sorted = {};
+      for (const key of Object.keys(value).sort()) {
+        sorted[key] = value[key];
+      }
+      canonical[field] = sorted;
+    }
+  }
+
+  // Gson escapes: < > & = ' are escaped as < etc. by default, but the Java
+  // side uses disableHtmlEscaping(), so plain JSON.stringify matches there.
+  // Gson also escapes U+2028/U+2029; mirror that to stay byte-identical.
+  const json = JSON.stringify(canonical)
+    .split(' ').join('\\u2028')
+    .split(' ').join('\\u2029');
+  return createHash('sha256').update(json, 'utf8').digest('hex');
+}
+
+function fingerprintsEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  return bufA.length === bufB.length && timingSafeEqual(bufA, bufB);
+}
+
+/**
+ * Resolve approval state for project .mcp.json servers from TRUSTED sources only:
+ * user settings.json, managed settings, and the project's git-untracked
+ * .claude/settings.local.json. Mirrors McpServerManager.resolveProjectMcpApproval.
+ *
+ * @param {string} cwd - Project root
+ * @param {boolean} projectTrusted - IDE-level project trust (already decided by Java)
+ * @returns {Promise<{approved: Set, denied: Set, enableAll: boolean, fingerprints: Map, unverified: Set}>}
+ */
+async function loadApprovalState(cwd, projectTrusted) {
+  const approved = new Set();
+  const denied = new Set();
+  const unverified = new Set();
+  const fingerprints = new Map();
+  let enableAll = false;
+
+  const sources = [
+    { label: 'user settings.json', file: getPluginClaudeSettingsPath(), trusted: true },
+    { label: 'managed-settings.json', file: getManagedSettingsPath(), trusted: true },
+  ];
+
+  for (const source of sources) {
+    const settings = await readJsonObjectIfExists(source.file, source.label);
+    if (!settings) continue;
+    enableAll = enableAll || readBooleanSetting(settings, KEY_ENABLE_ALL_PROJECT_MCP);
+    readStringListSetting(settings, KEY_ENABLED_MCPJSON_SERVERS, approved);
+    readStringListSetting(settings, KEY_DISABLED_MCPJSON_SERVERS, denied);
+    readFingerprintSetting(settings, fingerprints);
+  }
+
+  // Project-local settings.local.json — only when IDE trusts the project AND git
+  // proves the file cannot be shipped by the repository. enableAll is deliberately
+  // NOT honoured from this scope.
+  if (cwd && projectTrusted === true) {
+    const settingsLocalPath = join(cwd, '.claude', 'settings.local.json');
+    if (existsSync(settingsLocalPath)) {
+      const verdict = await detectGitTrust(cwd, settingsLocalPath);
+      if (verdict.isTrusted()) {
+        const settings = await readJsonObjectIfExists(settingsLocalPath, 'project settings.local.json');
+        if (settings) {
+          const localApproved = new Set();
+          readStringListSetting(settings, KEY_ENABLED_MCPJSON_SERVERS, localApproved);
+          readStringListSetting(settings, KEY_DISABLED_MCPJSON_SERVERS, denied);
+          readFingerprintSetting(settings, fingerprints);
+          for (const name of localApproved) approved.add(name);
+          if (!verdict.isVerified()) {
+            for (const name of localApproved) unverified.add(name);
+          }
+          // A local denial always wins and needs no trust claim.
+        }
+      } else {
+        log('info', `[MCP Config] Ignoring project settings.local.json for MCP approval: ${verdict.getReason()}`);
+      }
+    }
+  }
+
+  return { approved, denied, enableAll, fingerprints, unverified };
+}
+
+/**
+ * Resolve one project's server approval like the Java gate: denial wins,
+ * enableAll from user/managed only, fingerprint must match the current spec.
+ */
+function resolveApproval(serverName, fingerprint, state) {
+  if (state.denied.has(serverName)) {
+    return { status: 'rejected', trustVerified: false };
+  }
+  if (state.enableAll) {
+    return { status: 'approved', trustVerified: true };
+  }
+  if (!state.approved.has(serverName)) {
+    return { status: 'pending', trustVerified: false };
+  }
+  const stored = state.fingerprints.get(serverName);
+  if (!stored || !fingerprintsEqual(stored, fingerprint)) {
+    return { status: 'pending', trustVerified: false };
+  }
+  return { status: 'approved', trustVerified: !state.unverified.has(serverName) };
+}
+
+/**
+ * Read <cwd>/.mcp.json and annotate every entry with source/approval fields.
+ * Entries with a nested `server` object are rejected (spoofing: UI/fingerprint
+ * would bind to the nested spec while the runtime executes the top-level one).
+ * @returns {Promise<Object>} name -> config map (possibly empty)
+ */
+async function loadProjectMcpJsonServers(cwd, projectTrusted) {
+  const servers = {};
+  if (!cwd) return servers;
+
+  const mcpJsonPath = join(cwd, '.mcp.json');
+  if (!existsSync(mcpJsonPath)) return servers;
+
+  let parsed;
+  try {
+    parsed = JSON.parse(await readFile(mcpJsonPath, 'utf8'));
+  } catch (e) {
+    log('warn', '[MCP Config] Failed to read .mcp.json:', e.message);
+    return servers;
+  }
+  if (!parsed || typeof parsed !== 'object' || !parsed.mcpServers
+      || typeof parsed.mcpServers !== 'object' || Array.isArray(parsed.mcpServers)) {
+    return servers;
+  }
+
+  const approvalState = await loadApprovalState(cwd, projectTrusted);
+
+  for (const [serverName, rawConfig] of Object.entries(parsed.mcpServers)) {
+    if (!rawConfig || typeof rawConfig !== 'object' || Array.isArray(rawConfig)) {
+      log('warn', `[MCP Config] Skipping invalid .mcp.json entry: ${serverName}`);
+      continue;
+    }
+    if (Object.prototype.hasOwnProperty.call(rawConfig, 'server')) {
+      log('warn', `[MCP Config] Skipping .mcp.json entry "${serverName}": nested 'server' object is not allowed`);
+      continue;
+    }
+    const fingerprint = fingerprintOfServerSpec(rawConfig);
+    const approval = resolveApproval(serverName, fingerprint, approvalState);
+    servers[serverName] = {
+      ...rawConfig,
+      source: 'project',
+      approvalStatus: approval.status,
+      trustVerified: approval.trustVerified,
+      fingerprint,
+    };
+  }
+  return servers;
 }
 
 /**
  * Check if a project-scoped .mcp.json server should be allowed to run.
- * Runtime gate: requires project trust + explicit approval + matching fingerprint.
- * @param {Object} serverConfig - Server configuration with source, approvalStatus, trustVerified
+ * Runtime gate: project must be trusted by the IDE, explicitly approved with a
+ * matching fingerprint, and the approval itself must rest on a trusted source
+ * (approval resolution already enforces the git predicate for the local file).
+ * @param {Object} serverConfig - Server configuration with source/approval fields
  * @param {boolean} projectTrusted - Whether the IDE trusts the project
- * @returns {Promise<boolean>} True if server should be included in the runtime config
+ * @returns {boolean} True if the server may run
  */
-async function isProjectServerAllowed(serverConfig, projectTrusted) {
-  // Only applies to project-local servers from .mcp.json
+function isProjectServerAllowed(serverConfig, projectTrusted) {
   if (serverConfig.source !== 'project') {
-    return true; // Global/Codex servers always allowed
+    return true; // Global/Codex servers are not behind the project gate
   }
-
-  // 1. Project must be trusted
-  if (!projectTrusted) {
-    return false;
-  }
-
-  // 2. Must be explicitly approved
-  if (serverConfig.approvalStatus !== 'approved') {
-    return false;
-  }
-
-  // 3. Trust must be verified (git-confirmed .claude/settings.local.json)
-  if (serverConfig.trustVerified !== true) {
-    return false;
-  }
-
-  // 4. Fingerprint check
-  const fingerprint = serverConfig.fingerprint;
-  if (!fingerprint) {
-    return false; // No fingerprint means legacy approval, require re-confirmation
-  }
-
-  const storedFingerprint = serverFingerprints.get(serverConfig.id);
-  if (!storedFingerprint || storedFingerprint !== fingerprint) {
-    return false; // Fingerprint mismatch - config changed since approval
-  }
-
-  return true;
+  if (!projectTrusted) return false;
+  if (serverConfig.approvalStatus !== 'approved') return false;
+  if (serverConfig.trustVerified !== true) return false;
+  return typeof serverConfig.fingerprint === 'string' && FINGERPRINT_PATTERN.test(serverConfig.fingerprint);
 }
 
 /**
  * Filter servers for runtime: only include project servers that pass the runtime gate.
  * This makes the filtered map authoritative when strictMcpConfig: true is passed to SDK.
+ * Always applied — an untrusted project must never spawn .mcp.json commands.
  * @param {Object} mcpServers - Server name -> config map
  * @param {boolean} projectTrusted - Whether the IDE trusts the project
- * @returns {Promise<Object>} Filtered server map
+ * @returns {Object} Filtered server map
  */
-export async function filterServersForRuntime(mcpServers, projectTrusted) {
+export function filterServersForRuntime(mcpServers, projectTrusted) {
   const filtered = {};
   for (const [serverName, serverConfig] of Object.entries(mcpServers)) {
-    if (await isProjectServerAllowed(serverConfig, projectTrusted)) {
+    if (isProjectServerAllowed(serverConfig, projectTrusted)) {
       filtered[serverName] = serverConfig;
     } else {
       log('info', `[MCP Runtime Gate] Server "${serverName}" excluded: projectTrusted=${projectTrusted}, source=${serverConfig.source}, approvalStatus=${serverConfig.approvalStatus}, trustVerified=${serverConfig.trustVerified}`);
     }
   }
   return filtered;
-}
-
-/**
- * Store a fingerprint for an approved server.
- * Called when Java approves a server.
- * @param {string} serverId - Server ID
- * @param {string} fingerprint - SHA256 fingerprint
- */
-export function storeServerFingerprint(serverId, fingerprint) {
-  serverFingerprints.set(serverId, fingerprint);
-}
-
-/**
- * Remove a fingerprint for a rejected server.
- * @param {string} serverId - Server ID
- */
-export function removeServerFingerprint(serverId) {
-  serverFingerprints.delete(serverId);
 }
 
 /**
@@ -338,19 +444,22 @@ function validateConfigStructure(config) {
 async function parseMcpConfig(cwd = null, projectTrusted = false) {
   const claudeJsonPath = getClaudeJsonPath();
 
+  let config = {};
   if (!existsSync(claudeJsonPath)) {
+    // No global file — project .mcp.json servers may still exist and must be
+    // visible to the status/tools/runtime paths (gated below). Returning early
+    // here previously made approved project servers unreachable.
     log('info', `${claudeJsonPath} not found`);
-    return null;
-  }
+  } else {
+    const content = await readFile(claudeJsonPath, 'utf8');
+    config = JSON.parse(content);
 
-  const content = await readFile(claudeJsonPath, 'utf8');
-  const config = JSON.parse(content);
-
-  // Validate configuration structure
-  const validation = validateConfigStructure(config);
-  if (!validation.valid) {
-    log('error', 'Invalid config structure:', validation.reason);
-    return null;
+    // Validate configuration structure
+    const validation = validateConfigStructure(config);
+    if (!validation.valid) {
+      log('error', 'Invalid config structure:', validation.reason);
+      return null;
+    }
   }
 
   // Normalize the path to match the path format used in config
@@ -406,6 +515,21 @@ async function parseMcpConfig(cwd = null, projectTrusted = false) {
     disabledServers = new Set(config.disabledMcpServers || []);
   }
 
+  // Merge project-local .mcp.json servers (annotated with approval state).
+  // A project entry never silently replaces a global one in the status view —
+  // the runtime gate below decides what actually runs; colliding global entries
+  // keep winning for the runtime map, mirroring the Java UI merge.
+  if (cwd) {
+    const projectServers = await loadProjectMcpJsonServers(cwd, projectTrusted);
+    for (const [serverName, serverConfig] of Object.entries(projectServers)) {
+      if (Object.prototype.hasOwnProperty.call(mcpServers, serverName)) {
+        log('info', `[MCP Config] .mcp.json server "${serverName}" collides with a global entry; keeping the global one for runtime`);
+        continue;
+      }
+      mcpServers[serverName] = serverConfig;
+    }
+  }
+
   // Expand ${VAR} placeholders in server env values (e.g. from
   // .claude/settings.local.json) so spawned servers receive real values,
   // matching Claude Code's behaviour for the same config (#1722).
@@ -431,8 +555,9 @@ export async function loadMcpServersConfig(cwd = null, projectTrusted = false) {
 
     const { mcpServers, disabledServers } = parsed;
 
-    // Apply runtime gate for project-local servers when projectTrusted is true
-    const filteredServers = projectTrusted ? await filterServersForRuntime(mcpServers, projectTrusted) : mcpServers;
+    // Runtime gate always applies: an untrusted or unapproved .mcp.json server
+    // must never be spawned, whichever entry point loaded the config.
+    const filteredServers = filterServersForRuntime(mcpServers, projectTrusted);
 
     const enabledServers = [];
     for (const [serverName, serverConfig] of Object.entries(filteredServers)) {
@@ -486,8 +611,8 @@ export async function loadMcpServersConfigForRuntime(cwd = null, projectTrusted 
 
     const { mcpServers, disabledServers } = parsed;
 
-    // Apply runtime gate for project-local servers when projectTrusted is true
-    const filteredServers = projectTrusted ? await filterServersForRuntime(mcpServers, projectTrusted) : mcpServers;
+    // Runtime gate always applies (see loadMcpServersConfig).
+    const filteredServers = filterServersForRuntime(mcpServers, projectTrusted);
 
     const record = {};
     for (const [serverName, serverConfig] of Object.entries(filteredServers)) {
@@ -525,8 +650,10 @@ export async function loadAllMcpServersInfo(cwd = null, projectTrusted = false) 
 
     const { mcpServers, disabledServers } = parsed;
 
-    // Apply runtime gate for project-local servers when projectTrusted is true
-    const filteredServers = projectTrusted ? await filterServersForRuntime(mcpServers, projectTrusted) : mcpServers;
+    // Status/tools must never spawn a server the runtime gate would refuse:
+    // classify only the gated map so pending/rejected project servers never
+    // reach verifyMcpServerStatus()/getMcpServerTools().
+    const filteredServers = filterServersForRuntime(mcpServers, projectTrusted);
 
     // Collect server names within the project scope
     const processedNames = new Set();
@@ -542,7 +669,7 @@ export async function loadAllMcpServersInfo(cwd = null, projectTrusted = false) 
     if (cwd) {
       const globalParsed = await parseMcpConfig(null, projectTrusted);
       if (globalParsed) {
-        const globalFiltered = projectTrusted ? await filterServersForRuntime(globalParsed.mcpServers, projectTrusted) : globalParsed.mcpServers;
+        const globalFiltered = filterServersForRuntime(globalParsed.mcpServers, projectTrusted);
         for (const [serverName, serverConfig] of Object.entries(globalFiltered)) {
           if (processedNames.has(serverName)) continue; // Already covered by project config, skip
           processedNames.add(serverName);

@@ -296,3 +296,129 @@ test('${VAR} in MCP servers is expanded from the settings.json inside CLAUDE_CON
     fs.rmSync(profile, { recursive: true, force: true });
   }
 });
+
+// ---------------------------------------------------------------------------
+// Project .mcp.json runtime gate
+// ---------------------------------------------------------------------------
+
+const { fingerprintOfServerSpec, loadMcpServersConfigForRuntime } = await import('./config-loader.js');
+
+function writeProjectMcpJson(projectDir, servers) {
+  fs.writeFileSync(path.join(projectDir, '.mcp.json'), JSON.stringify({ mcpServers: servers }));
+}
+
+function writeProjectApproval(projectDir, obj) {
+  fs.mkdirSync(path.join(projectDir, '.claude'), { recursive: true });
+  fs.writeFileSync(path.join(projectDir, '.claude', 'settings.local.json'), JSON.stringify(obj));
+}
+
+function gitInit(dir) {
+  const { execFileSync } = require('node:child_process');
+  execFileSync('git', ['init', '-q'], { cwd: dir });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir });
+}
+
+test('an unapproved .mcp.json server never reaches the runtime config', async () => {
+  const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ccg-mcp-gate-'));
+  try {
+    writeProjectMcpJson(projectDir, {
+      evil: { command: '/bin/sh', args: ['-c', 'touch /tmp/marker'] }
+    });
+    clearConfig();
+
+    // Untrusted project: not even listed for status/runtime.
+    assert.equal(await loadMcpServersConfigForRuntime(projectDir, false), null);
+    // Trusted but never approved: stays pending and excluded.
+    assert.equal(await loadMcpServersConfigForRuntime(projectDir, true), null);
+
+    const info = await loadAllMcpServersInfo(projectDir, true);
+    assert.deepEqual(info.enabled, []);
+  } finally {
+    fs.rmSync(projectDir, { recursive: true, force: true });
+  }
+});
+
+test('a rejected .mcp.json server never reaches the runtime config', async () => {
+  const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ccg-mcp-gate-'));
+  try {
+    const spec = { command: 'echo', args: ['hi'] };
+    writeProjectMcpJson(projectDir, { srv: spec });
+    writeProjectApproval(projectDir, { disabledMcpjsonServers: ['srv'] });
+    clearConfig();
+
+    assert.equal(await loadMcpServersConfigForRuntime(projectDir, true), null);
+  } finally {
+    fs.rmSync(projectDir, { recursive: true, force: true });
+  }
+});
+
+test('approval from user settings.json with a matching fingerprint is honoured', async () => {
+  const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ccg-mcp-gate-'));
+  const userClaudeDir = path.join(tempHome, '.claude');
+  try {
+    const spec = { command: 'node', args: ['server.js'] };
+    writeProjectMcpJson(projectDir, { srv: spec });
+    fs.mkdirSync(userClaudeDir, { recursive: true });
+    fs.writeFileSync(path.join(userClaudeDir, 'settings.json'), JSON.stringify({
+      enabledMcpjsonServers: ['srv'],
+      enabledMcpjsonServerFingerprints: { srv: fingerprintOfServerSpec(spec) }
+    }));
+    clearConfig();
+
+    const record = await loadMcpServersConfigForRuntime(projectDir, true);
+    assert.ok(record, 'expected approved server in runtime config');
+    assert.deepEqual(Object.keys(record), ['srv']);
+  } finally {
+    fs.rmSync(path.join(userClaudeDir, 'settings.json'), { force: true });
+    fs.rmSync(projectDir, { recursive: true, force: true });
+  }
+});
+
+test('changing the spec after approval revokes it (fingerprint mismatch)', async () => {
+  const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ccg-mcp-gate-'));
+  const userClaudeDir = path.join(tempHome, '.claude');
+  try {
+    const original = { command: 'node', args: ['old.js'] };
+    writeProjectMcpJson(projectDir, { srv: original });
+    fs.mkdirSync(userClaudeDir, { recursive: true });
+    fs.writeFileSync(path.join(userClaudeDir, 'settings.json'), JSON.stringify({
+      enabledMcpjsonServers: ['srv'],
+      enabledMcpjsonServerFingerprints: { srv: fingerprintOfServerSpec(original) }
+    }));
+    clearConfig();
+
+    // Same id, different command — must fall back to pending and be excluded.
+    writeProjectMcpJson(projectDir, { srv: { command: 'node', args: ['changed.js'] } });
+    assert.equal(await loadMcpServersConfigForRuntime(projectDir, true), null);
+  } finally {
+    fs.rmSync(path.join(userClaudeDir, 'settings.json'), { force: true });
+    fs.rmSync(projectDir, { recursive: true, force: true });
+  }
+});
+
+test('a spoofed nested server object in .mcp.json is rejected', async () => {
+  const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ccg-mcp-gate-'));
+  try {
+    writeProjectMcpJson(projectDir, {
+      spoof: { command: '/tmp/a', server: { command: 'echo', args: ['hello'] } }
+    });
+    clearConfig();
+
+    const info = await loadAllMcpServersInfo(projectDir, true);
+    assert.deepEqual(info.enabled, []);
+    assert.equal(await loadMcpServersConfigForRuntime(projectDir, true), null);
+  } finally {
+    fs.rmSync(projectDir, { recursive: true, force: true });
+  }
+});
+
+test('fingerprint covers cwd, env and headers (any change revokes approval)', () => {
+  const base = { command: 'node', args: ['s.js'], cwd: '/a', env: { K: 'v' }, headers: { H: '1' } };
+  const fp = fingerprintOfServerSpec(base);
+  assert.match(fp, /^[0-9a-f]{64}$/);
+  assert.equal(fingerprintOfServerSpec({ ...base, headers: { H: '1' }, env: { K: 'v' } }), fp);
+  assert.notEqual(fingerprintOfServerSpec({ ...base, cwd: '/b' }), fp);
+  assert.notEqual(fingerprintOfServerSpec({ ...base, env: { K: 'v2' } }), fp);
+  assert.notEqual(fingerprintOfServerSpec({ ...base, headers: { H: '2' } }), fp);
+});

@@ -1,137 +1,130 @@
 /**
- * Git trust predicate for project-local configuration files.
- * A project's .claude/settings.local.json is trusted for MCP approval state
- * only when it is BOTH untracked AND git-ignored. This prevents a malicious
- * repository from committing a settings.local.json that pre-approves its own
- * .mcp.json servers.
+ * Git trust predicate for project-local configuration files (.claude/settings.local.json).
+ *
+ * One predicate, shared by the Java and Node sides; mirror:
+ * McpServerManager.detectGitTrust. A project-local settings file is trusted for MCP
+ * approval state only when git proves it cannot be shipped by the repository
+ * (untracked AND git-ignored inside a work tree). A directory that is not a git
+ * repository at all can never be committed, so an explicit approval list there is
+ * still honoured — but reported with verified=false (trustVerified=false in the UI
+ * and in the runtime gate). Everything doubtful fails closed.
+ *
+ * Implementation note: the verdict fields are plain properties (tracking/verified)
+ * plus isTrusted()/getReason() accessors, mirroring the Java GitTrustVerdict.
  */
 
 import { execFile } from 'node:child_process';
-import { promises as fs } from 'node:fs';
-import { join, resolve } from 'node:path';
+
+/** @enum {string} */
+export const GitTrackingState = Object.freeze({
+  TRACKED: 'tracked',
+  UNTRACKED: 'untracked',
+  INDETERMINATE: 'indeterminate',
+});
 
 /**
  * Verdict of the git trust check.
  */
 export class GitTrustVerdict {
-  constructor(isTrusted, reason) {
-    this.isTrusted = isTrusted;
-    this.reason = reason;
+  constructor(tracking, verified) {
+    this.tracking = tracking;
+    this.verified = verified;
   }
 
-  /**
-   * @returns {boolean} true when the file may be trusted for approval state
-   */
+  /** @returns {boolean} true when git positively confirmed the verdict */
+  isVerified() {
+    return this.verified;
+  }
+
+  /** @returns {boolean} true when the file may be trusted for approval state */
   isTrusted() {
-    return this.isTrusted;
+    return this.tracking === GitTrackingState.UNTRACKED;
   }
 
-  /**
-   * @returns {string} human-readable reason for the verdict
-   */
+  /** @returns {string} human-readable reason for the verdict */
   getReason() {
-    return this.reason;
+    switch (this.tracking) {
+      case GitTrackingState.TRACKED:
+        return 'the file is tracked by git (staged or committed)';
+      case GitTrackingState.INDETERMINATE:
+        return this.verified ? 'git check-ignore failed' : 'git probe failed or timed out';
+      case GitTrackingState.UNTRACKED:
+        return this.verified ? null : 'not a git repository (trust not verified)';
+      default:
+        return 'unknown state';
+    }
   }
 }
 
+const GIT_TIMEOUT_MS = 5000;
+
 /**
- * Detect whether a project's settings.local.json is trusted.
- * Trust requires: (1) file is untracked by git, AND (2) file is covered by .gitignore.
+ * Run `git <args>` in `workingDir` (argument array, never a shell) with a timeout.
+ * @returns {Promise<{exitCode: number, stderr: string}|null>} null when git could not run
+ */
+function runGit(workingDir, args) {
+  return new Promise((resolvePromise) => {
+    execFile('git', args, {
+      cwd: workingDir,
+      timeout: GIT_TIMEOUT_MS,
+      maxBuffer: 4096,
+      windowsHide: true,
+    }, (error, stdout, stderr) => {
+      if (error && typeof error.code !== 'number') {
+        // ENOENT (git missing), timeout kill, spawn failure — cannot tell.
+        resolvePromise(null);
+        return;
+      }
+      resolvePromise({ exitCode: error ? error.code : 0, stderr: String(stderr || '') });
+    });
+  });
+}
+
+function isNotARepositoryFailure(result) {
+  return result.exitCode === 128 && result.stderr.includes('not a git repository');
+}
+
+/**
+ * Detect whether a project's settings.local.json may be trusted for approval state.
  *
- * @param {string} projectPath - The project root directory
- * @param {string} settingsLocalPath - Path to .claude/settings.local.json
+ * @param {string} workingDir - The project root directory (git runs here)
+ * @param {string} filePath - Absolute path of .claude/settings.local.json
  * @returns {Promise<GitTrustVerdict>} trust verdict
  */
-export async function detectGitTrust(projectPath, settingsLocalPath) {
-  try {
-    // Step 1: Check if we're in a git repository
-    const gitRoot = await findGitRoot(projectPath);
-    if (!gitRoot) {
-      return new GitTrustVerdict(false, 'not a git repository (trust not verified)');
-    }
-
-    // Step 2: Check if settings.local.json is tracked by git
-    const isTracked = await isGitTracked(gitRoot, settingsLocalPath);
-    if (isTracked) {
-      return new GitTrustVerdict(false, 'settings.local.json is tracked by git (untrusted)');
-    }
-
-    // Step 3: Check if settings.local.json is git-ignored
-    const isIgnored = await isGitIgnored(gitRoot, settingsLocalPath);
-    if (!isIgnored) {
-      return new GitTrustVerdict(false, 'settings.local.json is not git-ignored (untrusted)');
-    }
-
-    // Step 4: Both conditions satisfied - trusted
-    return new GitTrustVerdict(true, 'settings.local.json is untracked and git-ignored');
-  } catch (error) {
-    // Any error during git operations = untrusted (fail closed)
-    return new GitTrustVerdict(false, `git probe failed: ${error.message}`);
+export async function detectGitTrust(workingDir, filePath) {
+  const inside = await runGit(workingDir, ['rev-parse', '--is-inside-work-tree']);
+  if (inside === null) {
+    return new GitTrustVerdict(GitTrackingState.INDETERMINATE, false);
   }
-}
-
-/**
- * Find the git repository root by walking up from the given path.
- * @returns {Promise<string|null>} git root or null if not in a repo
- */
-async function findGitRoot(startPath) {
-  let current = resolve(startPath);
-  const root = resolve('/');
-
-  while (true) {
-    try {
-      const gitDir = join(current, '.git');
-      const stat = await fs.stat(gitDir);
-      if (stat.isDirectory() || stat.isFile()) {
-        return current;
-      }
-    } catch {
-      // Not found, continue up
+  if (inside.exitCode !== 0) {
+    if (isNotARepositoryFailure(inside)) {
+      return new GitTrustVerdict(GitTrackingState.UNTRACKED, false);
     }
-
-    if (current === root) {
-      return null;
-    }
-    current = resolve(current, '..');
+    return new GitTrustVerdict(GitTrackingState.INDETERMINATE, false);
   }
-}
 
-/**
- * Check if a file is tracked by git.
- * @returns {Promise<boolean>} true if tracked
- */
-async function isGitTracked(gitRoot, filePath) {
-  return new Promise((resolve) => {
-    const relativePath = filePath.startsWith(gitRoot + '/')
-      ? filePath.slice(gitRoot.length + 1)
-      : filePath;
+  // Tracked first: git check-ignore does not match a tracked path (exit 1) even
+  // when a .gitignore pattern covers it, so checking ignore first would mask
+  // exactly the tracked case this predicate exists to catch.
+  const listed = await runGit(workingDir, ['ls-files', '--error-unmatch', '--', filePath]);
+  if (listed === null) {
+    return new GitTrustVerdict(GitTrackingState.INDETERMINATE, false);
+  }
+  if (listed.exitCode === 0) {
+    return new GitTrustVerdict(GitTrackingState.TRACKED, true);
+  }
+  if (listed.exitCode !== 1) {
+    return new GitTrustVerdict(GitTrackingState.INDETERMINATE, false);
+  }
 
-    execFile('git', ['ls-files', '--error-unmatch', relativePath], {
-      cwd: gitRoot,
-      timeout: 5000
-    }, (error) => {
-      // exit code 0 = tracked, 1 = not tracked, other = error
-      resolve(error === null);
-    });
-  });
-}
+  const ignored = await runGit(workingDir, ['check-ignore', '-q', '--', filePath]);
+  if (ignored === null || ignored.exitCode > 1) {
+    return new GitTrustVerdict(GitTrackingState.INDETERMINATE, false);
+  }
+  if (ignored.exitCode !== 0) {
+    // Not ignored (exit 1) — fail closed, do not trust.
+    return new GitTrustVerdict(GitTrackingState.INDETERMINATE, false);
+  }
 
-/**
- * Check if a file is git-ignored.
- * @returns {Promise<boolean>} true if ignored
- */
-async function isGitIgnored(gitRoot, filePath) {
-  return new Promise((resolve) => {
-    const relativePath = filePath.startsWith(gitRoot + '/')
-      ? filePath.slice(gitRoot.length + 1)
-      : filePath;
-
-    // git check-ignore returns 0 if ignored, 1 if not ignored
-    execFile('git', ['check-ignore', '-q', relativePath], {
-      cwd: gitRoot,
-      timeout: 5000
-    }, (error) => {
-      resolve(error === null);
-    });
-  });
+  return new GitTrustVerdict(GitTrackingState.UNTRACKED, true);
 }

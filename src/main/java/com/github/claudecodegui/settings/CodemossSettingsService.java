@@ -1608,6 +1608,42 @@ public class CodemossSettingsService {
         return withConfigTransaction(() -> mcpServerManager.deleteMcpServer(serverId));
     }
 
+    /**
+     * Approve (or reject) a project-scoped .mcp.json server, binding the decision
+     * to the sha256 fingerprint of the spec currently in .mcp.json.
+     *
+     * @param serverId    the server name from .mcp.json
+     * @param projectPath the project root directory
+     * @param approve     true to approve, false to reject
+     * @throws IOException if writing fails or the id/trust checks fail
+     */
+    public void approveProjectMcpJsonServer(String serverId, String projectPath, boolean approve) throws IOException {
+        if (approve) {
+            mcpServerManager.approveProjectMcpJsonServer(serverId, projectPath);
+        } else {
+            mcpServerManager.rejectProjectMcpJsonServer(serverId, projectPath);
+        }
+    }
+
+    /**
+     * Approve a project-scoped .mcp.json server (see
+     * {@link #approveProjectMcpJsonServer(String, String, boolean)}).
+     *
+     * @throws IOException if writing fails
+     */
+    public void approveProjectMcpJsonServer(String serverId, String projectPath) throws IOException {
+        approveProjectMcpJsonServer(serverId, projectPath, true);
+    }
+
+    /**
+     * Reject a project-scoped .mcp.json server.
+     *
+     * @throws IOException if writing fails
+     */
+    public void rejectProjectMcpJsonServer(String serverId, String projectPath) throws IOException {
+        approveProjectMcpJsonServer(serverId, projectPath, false);
+    }
+
     // ==================== Codex MCP Server Management ====================
 
     public CodexMcpServerManager getCodexMcpServerManager() {

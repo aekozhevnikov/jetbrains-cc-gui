@@ -30,7 +30,9 @@ public class McpServerHandler extends BaseMessageHandler {
         "add_mcp_server",
         "update_mcp_server",
         "delete_mcp_server",
-        "toggle_mcp_server"
+        "toggle_mcp_server",
+        "approve_mcp_server",
+        "reject_mcp_server"
     };
 
     public McpServerHandler(HandlerContext context) {
@@ -65,6 +67,12 @@ public class McpServerHandler extends BaseMessageHandler {
                 return true;
             case "toggle_mcp_server":
                 handleToggleMcpServer(content);
+                return true;
+            case "approve_mcp_server":
+                handleApproveMcpServer(content);
+                return true;
+            case "reject_mcp_server":
+                handleRejectMcpServer(content);
                 return true;
             default:
                 return false;
@@ -369,5 +377,81 @@ public class McpServerHandler extends BaseMessageHandler {
                 callJavaScript("window.showError", escapeJs("切换 MCP 服务器状态失败: " + e.getMessage()));
             });
         }
+    }
+
+    /**
+     * Approve a project-scoped .mcp.json server.
+     *
+     * <p>The request must carry the {@code fingerprint} the UI displayed; when it is
+     * present and no longer matches the spec currently in .mcp.json, the approval is
+     * refused so the user never approves a spec they did not see. The fingerprint is
+     * recomputed server-side — the client's value is only a freshness check.
+     */
+    private void handleApproveMcpServer(String content) {
+        handleProjectMcpApproval(content, true);
+    }
+
+    /**
+     * Reject a project-scoped .mcp.json server.
+     */
+    private void handleRejectMcpServer(String content) {
+        handleProjectMcpApproval(content, false);
+    }
+
+    private void handleProjectMcpApproval(String content, boolean approve) {
+        // The git probe inside the approval path can take up to ~15s of subprocess
+        // waits; never run it on the EDT (the old code froze the IDE here).
+        CompletableFuture.runAsync(() -> {
+            try {
+                Gson gson = new Gson();
+                JsonObject json = gson.fromJson(content, JsonObject.class);
+                if (json == null || !json.has("serverId") || json.get("serverId").isJsonNull()) {
+                    showApprovalError("Missing serverId in approval request", approve);
+                    return;
+                }
+                String serverId = json.get("serverId").getAsString();
+                String expectedFingerprint = json.has("fingerprint") && !json.get("fingerprint").isJsonNull()
+                        ? json.get("fingerprint").getAsString()
+                        : null;
+                String projectPath = context.getProject() != null
+                        ? context.getProject().getBasePath()
+                        : null;
+
+                if (projectPath == null) {
+                    showApprovalError("No project context available", approve);
+                    return;
+                }
+
+                // Bind the decision to the spec the user was shown.
+                if (approve && expectedFingerprint != null) {
+                    String current = com.github.claudecodegui.settings.McpServerManager
+                            .fingerprintOfProjectServer(projectPath, serverId);
+                    if (current == null || !current.equals(expectedFingerprint)) {
+                        showApprovalError("The .mcp.json entry changed since it was displayed; "
+                                + "please review it again before approving", approve);
+                        return;
+                    }
+                }
+
+                context.getSettingsService().approveProjectMcpJsonServer(serverId, projectPath, approve);
+                LOG.info("[McpServerHandler] " + (approve ? "Approved" : "Rejected")
+                        + " project MCP server: " + serverId);
+
+                ApplicationManager.getApplication().invokeLater(() -> {
+                    handleGetMcpServers();
+                });
+            } catch (Exception e) {
+                LOG.error("[McpServerHandler] Failed to " + (approve ? "approve" : "reject")
+                        + " MCP server: " + e.getMessage(), e);
+                showApprovalError(e.getMessage(), approve);
+            }
+        });
+    }
+
+    private void showApprovalError(String message, boolean approve) {
+        ApplicationManager.getApplication().invokeLater(() -> {
+            callJavaScript("window.showError",
+                    escapeJs((approve ? "批准 MCP 服务器失败: " : "拒绝 MCP 服务器失败: ") + message));
+        });
     }
 }

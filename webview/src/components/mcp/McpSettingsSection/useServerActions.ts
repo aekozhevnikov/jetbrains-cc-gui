@@ -61,6 +61,25 @@ export function useServerActions({
     setDeletingServer(null);
   }, [deletingServer, messagePrefix, isCodexMode, addToast, t, loadServers]);
 
+  // Approve project-scoped .mcp.json server. The fingerprint the UI displayed is
+  // sent along so Java can refuse when .mcp.json changed in between (approving a
+  // spec the user never saw); no success toast until Java confirms via reload.
+  const handleApprove = useCallback((server: McpServer) => {
+    if (!isCodexMode) {
+      sendToJava('approve_mcp_server', { serverId: server.id, fingerprint: server.fingerprint ?? null });
+      setTimeout(() => loadServers(), 100);
+    }
+  }, [isCodexMode, loadServers]);
+
+  // Reject project-scoped .mcp.json server (no optimistic success toast — Java
+  // reports failures, e.g. an untrusted settings.local.json, via showError).
+  const handleReject = useCallback((server: McpServer) => {
+    if (!isCodexMode) {
+      sendToJava('reject_mcp_server', { serverId: server.id });
+      setTimeout(() => loadServers(), 100);
+    }
+  }, [isCodexMode, loadServers]);
+
   // Cancel deletion
   const cancelDelete = useCallback(() => {
     setShowConfirmDialog(false);
@@ -222,5 +241,7 @@ export function useServerActions({
     handleSelectPreset,
     handleCopyUrl,
     handleCopyConfig,
+    handleApprove,
+    handleReject,
   };
 }
