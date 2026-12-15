@@ -397,6 +397,11 @@ export async function disposeRuntime(runtime, callbacks) {
  * reads it). The SDK calls the `stderr` option only from its own spawn, so a
  * launcher started by a custom spawner (Windows .cmd/.bat) gets the same
  * handler passed to that spawner.
+ *
+ * Bridge-internal keys (envFile/envFileFingerprint/projectTrusted) live on
+ * baseOptions for buildRuntimeSignature/createRuntime bookkeeping but must
+ * never reach the SDK query options: they are not SDK fields and the env
+ * file path must not leak toward the CLI child env or SDK diagnostics.
  */
 export function buildRuntimeQueryOptions(runtime, baseOptions, claudeCliTestHooks = {}) {
   const stderr = (data) => {
@@ -411,7 +416,8 @@ export function buildRuntimeQueryOptions(runtime, baseOptions, claudeCliTestHook
     } catch (_) {
     }
   };
-  const options = { ...baseOptions, stderr };
+  const { envFile: _e, envFileFingerprint: _f, projectTrusted: _t, ...sdkOptions } = baseOptions || {};
+  const options = { ...sdkOptions, stderr };
   if (baseOptions.pathToClaudeCodeExecutable) {
     Object.assign(options, claudeCliSdkOptions(baseOptions.pathToClaudeCodeExecutable, { ...claudeCliTestHooks, stderr }));
   }

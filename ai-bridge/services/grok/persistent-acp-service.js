@@ -14,7 +14,7 @@
 
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join, resolve as resolvePath } from 'node:path';
 
 import {
   GrokAcpClient,
@@ -45,6 +45,8 @@ import {
   handleAskUserQuestionServerRequest,
 } from './grok-question-bridge.js';
 import { billingToCapacity } from './grok-billing.js';
+import { createHash } from 'node:crypto';
+import { stat } from 'node:fs/promises';
 
 export { buildGrokContextUsagePayload, extractUsedTokens };
 
@@ -95,7 +97,46 @@ function makeRuntimeKey(params) {
   const hasKey = !!(params.apiKey || process.env.XAI_API_KEY || process.env.GROK_API_KEY);
   const authFp = authMethod + ':' + (hasKey ? 'key' : 'nokey');
   const baseFp = String(params.baseUrl || '').trim() || 'direct';
-  return [epoch, sid, cwd, model, perm, authFp + '|' + baseFp].join('|');
+  // Env-file identity is frozen at spawn (vars are loaded into process.env in
+  // createRuntime), so path + fingerprint must be part of the key or an
+  // edited .env would never reach the warm ACP child. The daemon computes
+  // params.envFileFingerprint via resolveEnvFileFingerprint() before
+  // createRuntime; makeRuntimeKey falls back to the raw path when it is
+  // absent (e.g. unit tests, direct daemon calls). Never log file values.
+  const envFileRaw = typeof params.envFile === 'string' && params.envFile.trim()
+    ? params.envFile
+    : (typeof params.env?.envFile === 'string' ? params.env.envFile : '');
+  const envFile = envFileRaw.trim();
+  const envFp = typeof params.envFileFingerprint === 'string' && params.envFileFingerprint.trim()
+    ? params.envFileFingerprint.trim()
+    : '';
+  const envPart = envFile ? 'env:' + envFile + '|' + envFp : 'env:none';
+  return [epoch, sid, cwd, model, perm, authFp + '|' + baseFp, envPart].join('|');
+}
+
+async function fingerprintEnvFile(envFile) {
+  if (!envFile) return '';
+  try {
+    const st = await stat(envFile);
+    return createHash('sha256')
+      .update(`${envFile}|${st.mtimeMs}|${st.size}`)
+      .digest('hex')
+      .slice(0, 16);
+  } catch {
+    return 'missing';
+  }
+}
+
+async function resolveEnvFileFingerprint(params) {
+  if (typeof params.envFileFingerprint === 'string' && params.envFileFingerprint.trim()) {
+    return params.envFileFingerprint.trim();
+  }
+  const envFile = params.envFile || params.env?.envFile || null;
+  if (!envFile) return '';
+  const cwd = (params.cwd || '').trim() || process.cwd();
+  const resolved = isAbsolute(envFile) ? envFile : resolvePath(cwd, envFile);
+  params.envFileFingerprint = await fingerprintEnvFile(resolved);
+  return params.envFileFingerprint;
 }
 
 function getRuntime(key) {
@@ -177,6 +218,7 @@ runtimeCleanupTimer.unref();
 // =============================================================================
 
 async function createRuntime(params, { log } = {}) {
+  await resolveEnvFileFingerprint(params);
   const key = makeRuntimeKey(params);
   const existing = getRuntime(key);
   if (existing && !existing.closed) {
@@ -508,6 +550,7 @@ async function executeTurn(runtime, params, normalizer) {
 // =============================================================================
 
 export async function sendMessagePersistent(params = {}) {
+  await resolveEnvFileFingerprint(params);
   const key = makeRuntimeKey(params);
   let runtime;
   try {
@@ -920,6 +963,8 @@ export const __testing = {
   getActiveTurnRuntime: () => activeTurnRuntime,
   getActiveTurnRuntimeInternal: () => activeTurnRuntime,
   makeRuntimeKey,
+  fingerprintEnvFile,
+  resolveEnvFileFingerprint,
   normalizePermissionMode,
   fetchBillingEphemeral,
   resetRegistry: () => {

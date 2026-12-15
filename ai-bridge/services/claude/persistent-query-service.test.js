@@ -587,6 +587,26 @@ test('runtime options keep stderr collection for the SDK own spawn too', () => {
   assert.equal('spawnClaudeCodeProcess' in options, false);
 });
 
+test('runtime SDK options strip bridge envFile keys but keep them on base options', () => {
+  const runtime = { stderrLines: [] };
+  const baseOptions = {
+    cwd: '/tmp/proj',
+    envFile: '/tmp/proj/.env',
+    envFileFingerprint: '0123456789abcdef',
+    projectTrusted: true,
+    permissionMode: 'default',
+  };
+  const options = buildRuntimeQueryOptions(runtime, baseOptions);
+  assert.equal('envFile' in options, false);
+  assert.equal('envFileFingerprint' in options, false);
+  assert.equal('projectTrusted' in options, false);
+  assert.equal(options.cwd, '/tmp/proj');
+  assert.equal(options.permissionMode, 'default');
+  // baseOptions is untouched: buildRuntimeSignature/createRuntime still read it.
+  assert.equal(baseOptions.envFile, '/tmp/proj/.env');
+  assert.equal(baseOptions.envFileFingerprint, '0123456789abcdef');
+});
+
 test('notifyExpiredResume ignores old stderr when the current failure is unrelated', () => {
   const capture = captureDaemonEvents();
   try {

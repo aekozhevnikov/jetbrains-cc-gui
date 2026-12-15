@@ -93,6 +93,48 @@ test('makeRuntimeKey includes auth fingerprint (key vs oauth)', () => {
   assert.notEqual(withKey, withoutKey);
 });
 
+test('makeRuntimeKey includes env file fingerprint so edited .env rebuilds runtime', () => {
+  const base = { runtimeSessionEpoch: 'e', sessionId: '', cwd: '/tmp', model: '', permissionMode: '' };
+  const noEnv = makeRuntimeKey({ ...base });
+  const envA = makeRuntimeKey({ ...base, envFile: '/tmp/proj/.env', envFileFingerprint: 'aaaaaaaaaaaaaaaa' });
+  const envB = makeRuntimeKey({ ...base, envFile: '/tmp/proj/.env', envFileFingerprint: 'bbbbbbbbbbbbbbbb' });
+  const envPathOnly = makeRuntimeKey({ ...base, envFile: '/tmp/proj/.env' });
+  assert.notEqual(noEnv, envA);
+  assert.notEqual(envA, envB);
+  assert.notEqual(envPathOnly, envA);
+  assert.equal(makeRuntimeKey({ ...base, envFile: '/tmp/proj/.env', envFileFingerprint: 'aaaaaaaaaaaaaaaa' }), envA);
+});
+
+test('fingerprintEnvFile hashes mtime+size only and reports missing files', async () => {
+  const { mkdtemp, writeFile } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = await mkdtemp(join(tmpdir(), 'grok-envfp-'));
+  const file = join(dir, '.env');
+  await writeFile(file, 'GROK_ENVFP_PROBE=one\n');
+  const fp1 = await __testing.fingerprintEnvFile(file);
+  const fp2 = await __testing.fingerprintEnvFile(file);
+  assert.equal(fp1, fp2);
+  assert.match(fp1, /^[0-9a-f]{16}$/);
+  assert.equal(await __testing.fingerprintEnvFile(join(dir, 'missing.env')), 'missing');
+  assert.equal(await __testing.fingerprintEnvFile(''), '');
+});
+
+test('resolveEnvFileFingerprint resolves relative envFile against cwd without mutating on missing file param', async () => {
+  const { mkdtemp, writeFile } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = await mkdtemp(join(tmpdir(), 'grok-envfp-rel-'));
+  await writeFile(join(dir, '.env'), 'A=1\n');
+  const params = { cwd: dir, envFile: '.env' };
+  const fp = await __testing.resolveEnvFileFingerprint(params);
+  assert.match(fp, /^[0-9a-f]{16}$/);
+  assert.equal(params.envFileFingerprint, fp);
+  const noEnv = { cwd: dir };
+  assert.equal(await __testing.resolveEnvFileFingerprint(noEnv), '');
+  assert.equal('envFileFingerprint' in noEnv, false);
+});
+
 // ---------------------------------------------------------------------------
 // Registry + setPermissionModePersistent (live mode — silence fix)
 // ---------------------------------------------------------------------------

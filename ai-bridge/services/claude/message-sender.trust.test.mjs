@@ -19,3 +19,13 @@ test('the per-process sender loads project settings only for a trusted project',
   assert.deepEqual(__testing.buildQueryOptions({ ...base, projectTrusted: false }).settingSources, ['user']);
   assert.deepEqual(__testing.buildQueryOptions({ ...base }).settingSources, ['user']);
 });
+
+test('per-process SDK options never carry envFile/projectTrusted bridge keys', () => {
+  const opts = __testing.buildQueryOptions({ ...base, projectTrusted: true, envFile: '/tmp/proj/.env' });
+  assert.equal('envFile' in opts, false);
+  assert.equal('envFileFingerprint' in opts, false);
+  assert.equal('projectTrusted' in opts, false);
+  const optsUntrusted = __testing.buildQueryOptions({ ...base, projectTrusted: false, envFile: '/tmp/proj/.env' });
+  assert.equal('envFile' in optsUntrusted, false);
+  assert.equal('projectTrusted' in optsUntrusted, false);
+});
