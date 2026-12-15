@@ -93,7 +93,7 @@ function resolveThinkingConfig(settings) {
 /**
  * Build query options object shared by both send functions.
  */
-function buildQueryOptions({ workingDirectory, permissionMode, sdkModelName, maxThinkingTokens, streamingEnabled, systemPromptAppend, preToolUseHook, sdkStderrLines, mcpServers, modelId, settingsEnv, resolvedModelId, ultracode, childEnv, projectTrusted, envFile }) {
+function buildQueryOptions({ workingDirectory, permissionMode, sdkModelName, maxThinkingTokens, streamingEnabled, systemPromptAppend, preToolUseHook, sdkStderrLines, mcpServers, modelId, settingsEnv, resolvedModelId, ultracode, childEnv, projectTrusted /* only for settingSources/trust bookkeeping here */ }) {
   const claudeCliOverride = getClaudeCliPathOverride();
   const stderr = (data) => {
     try {
@@ -127,8 +127,11 @@ function buildQueryOptions({ workingDirectory, permissionMode, sdkModelName, max
     ...(permissionMode === 'bypassPermissions' && { allowDangerouslySkipPermissions: true }),
     ...(mcpServers && { mcpServers, strictMcpConfig: true }),
     // Env file is loaded into process.env by the caller before query() (see
-    // sendMessage/sendMessageWithAttachments); never forwarded to the SDK.
-    ...(envFile ? { envFile, projectTrusted: !!projectTrusted } : {}),
+    // sendMessage/sendMessageWithAttachments). envFile/projectTrusted are
+    // bridge-internal signals only: the caller already applied the file
+    // (trust-gated) above, and forwarding the path into SDK options would
+    // leak it toward the CLI child env / SDK diagnostics. Do not add them
+    // to the returned options object.
     ...claudeCliSdkOptions(claudeCliOverride, { stderr }),
     systemPrompt: {
       type: 'preset',
@@ -561,7 +564,7 @@ export async function sendMessage(message, resumeSessionId = null, cwd = null, p
     const trusted = projectTrustFor(projectTrusted, cwd, workingDirectory);
     await applyRequestEnvFile(envFile, workingDirectory, trusted);
     const mcpServers = await loadMcpServersConfigAsRecord(workingDirectory, trusted);
-    const options = buildQueryOptions({ workingDirectory, permissionMode: effectivePermissionMode, sdkModelName, maxThinkingTokens, streamingEnabled, systemPromptAppend, preToolUseHook, sdkStderrLines, mcpServers, modelId: model, settingsEnv: settings?.env, resolvedModelId: resolvedModel, ultracode, childEnv: supplier?.env, projectTrusted: trusted, envFile });
+    const options = buildQueryOptions({ workingDirectory, permissionMode: effectivePermissionMode, sdkModelName, maxThinkingTokens, streamingEnabled, systemPromptAppend, preToolUseHook, sdkStderrLines, mcpServers, modelId: model, settingsEnv: settings?.env, resolvedModelId: resolvedModel, ultracode, childEnv: supplier?.env, projectTrusted: trusted });
     options.settings = buildSessionClaudeSettingsOverride(supplier, options.settings);
 
     if (normalizedReasoningEffort) {
@@ -647,7 +650,7 @@ export async function sendMessageWithAttachments(message, resumeSessionId = null
     const trusted = projectTrustFor(stdinData?.projectTrusted, cwd, workingDirectory);
     await applyRequestEnvFile(stdinData?.envFile || stdinData?.env?.envFile || null, workingDirectory, trusted);
     const mcpServers = await loadMcpServersConfigAsRecord(workingDirectory, trusted);
-    const options = buildQueryOptions({ workingDirectory, permissionMode: normalizedPermissionMode, sdkModelName, maxThinkingTokens, streamingEnabled, systemPromptAppend, preToolUseHook, sdkStderrLines, mcpServers, modelId: model, settingsEnv: settings?.env, resolvedModelId: resolvedAttachModel, ultracode: stdinData?.ultracode, childEnv: supplier?.env, projectTrusted: trusted, envFile: stdinData?.envFile || stdinData?.env?.envFile || null });
+    const options = buildQueryOptions({ workingDirectory, permissionMode: normalizedPermissionMode, sdkModelName, maxThinkingTokens, streamingEnabled, systemPromptAppend, preToolUseHook, sdkStderrLines, mcpServers, modelId: model, settingsEnv: settings?.env, resolvedModelId: resolvedAttachModel, ultracode: stdinData?.ultracode, childEnv: supplier?.env, projectTrusted: trusted });
     options.settings = buildSessionClaudeSettingsOverride(supplier, options.settings);
 
     if (reasoningEffort) {

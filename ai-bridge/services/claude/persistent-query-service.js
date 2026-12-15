@@ -185,6 +185,8 @@ function buildQueryOptions(workingDirectory, sdkModelName, permissionMode, maxTh
     // Env file resolved by Java (daemon params). Loaded into process.env by
     // createRuntime before spawn, gated on projectTrusted there; carried in
     // options so buildRuntimeSignature can include it (edits rebuild runtime).
+    // buildRuntimeQueryOptions strips these bridge-internal keys before the
+    // SDK query() call so the env file path never reaches SDK options.
     ...(envFile ? { envFile, envFileFingerprint: envFileFingerprint || '', projectTrusted: !!projectTrusted } : {}),
     settings: withUltracodeSetting(buildWebviewControlledSettingsOverride(modelId, settingsEnv, resolvedModelId), ultracode),
     ...(reasoningEffort && { effort: reasoningEffort }),
